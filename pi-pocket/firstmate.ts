@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import {
     AgentDoc,
     defineExtension,
@@ -30,11 +30,11 @@ import {
     wrapTool,
 } from "@earendil-works/pi-durable";
 import { awaitWithContext, type Context, withAbortSignal } from "@earendil-works/chord/context";
-import type { ConversationHandle, ConversationId, GenerationHooks, HookApi, ToolExecutionApi, ToolRegistration, TaskRuntime, Tx } from "@earendil-works/pi-durable";
+import type { ConversationHandle, ConversationId, GenerationHooks, HookApi, SubmissionDraft, SubmissionId, ToolExecutionApi, ToolRegistration, TaskRuntime, Tx } from "@earendil-works/pi-durable";
 import type { ExecutionEnv, FileError, Result } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { createBashTool } from "@earendil-works/pi-durable/tools";
-import type { Host } from "./_pocket.d.ts";
+import type { Host, Web } from "./_pocket.d.ts";
 
 // Tools return `output`: version 2 of Pi Pocket's extension API.
 export const pocketApi = 2;
@@ -397,17 +397,30 @@ type RunnerInput = { person: string; text: string };
 type RunnerClaim = Pick<RunnerBinding, "person" | "home" | "homeId" | "generation"> & { installation: string };
 type RunnerPreview = { notice: string; digest?: string; claim?: RunnerClaim };
 type RunnerDelivery = { token: string; attempt: number; requestId: string; retryAt: number };
-type RunnerPhase = {
-    phase: "poll" | "deliver";
+type RunnerPhase = ({ phase: "poll" } | { phase: "deliver" }) & {
     cursor: string;
     lastGood: number;
     misses: number;
     delivery?: RunnerDelivery;
 };
+type RunnerRuntime = TaskRuntime<RunnerClaim, RunnerPhase, null, object>;
+type RunnerCommandRun = { kind: "ran" } & Awaited<ReturnType<HomeOps["exec"]>>;
+type RunnerCommandResult = RunnerCommandRun | { kind: "paused"; detail: string } | { kind: "offline" };
 type RunnerHealth = { state: "healthy" | "offline" | "paused"; lastGood: number; detail?: string };
 type RunnerCommit = { readonly conversationId: ConversationId; commit(change: (tx: Tx) => Promise<undefined>, context: Context): Promise<unknown> };
 const sameClaim = (a: RunnerClaim | undefined, b: RunnerClaim) => a !== undefined && a.person === b.person &&
     a.home === b.home && a.homeId === b.homeId && a.generation === b.generation && a.installation === b.installation;
+
+type TransactionAdmission = (tx: Tx, draft: SubmissionDraft) => Promise<SubmissionId>;
+
+/** Pi 1.7 names transactional admission separately; submit(draft, context) is unchanged. */
+function admitInTask(
+    conversation: { admit: TransactionAdmission } | { submit: TransactionAdmission },
+    tx: Tx,
+    draft: SubmissionDraft,
+): Promise<SubmissionId> {
+    return "admit" in conversation ? conversation.admit(tx, draft) : conversation.submit(tx, draft);
+}
 
 async function runnerHelper(checked: Extract<HomeCheck, { kind: "preview" }>, context: Context) {
     const { ops, home } = checked;
@@ -478,7 +491,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     ];
     for (const stop of stops) web?.onDispose?.(stop);
 
-    const ownerInput = async (api: HookApi, context: Context): Promise<RunnerInput | undefined> => {
+    const ownerInput = async (api: Pick<HookApi, "conversationId" | "snapshot">, context: Context): Promise<RunnerInput | undefined> => {
         const id = Number(api.conversationId);
         const requester = host.requesterOf?.(api.conversationId);
         if (requester === undefined || host.roleOf?.(requester) !== "owner") return undefined;
@@ -553,7 +566,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (previous?.state === next.state) return;
         host.notice?.(next.state === "healthy" ? "info" : "warning", `Firstmate runner monitoring ${next.state}${next.detail === undefined ? "." : `: ${next.detail}`}`, id);
     };
-    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context, timeout = HOME_COMMAND_MS) => {
+    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context, timeout = HOME_COMMAND_MS): Promise<RunnerCommandResult> => {
         const authorized = async () => sameClaim(await lookup(id), claim) && active(id, claim);
         if (!(await authorized())) return { kind: "paused" as const, detail: "return to this conversation as its owner to check the binding." };
         const checked = await checkHome(source, context);
@@ -584,9 +597,9 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const result = await command(id, claim, source, op, args, context);
             if (result.kind !== "ran") return result;
             if (result.code === 0 && result.stdout === "changed\n") return { kind: "changed" as const };
-            const match = /^ready ([A-Za-z0-9._-]+) (\S+) (true|false)\n$/.exec(result.stdout);
-            if (result.code === 0 && match && (match[2] === "-" || HOME_ID.test(match[2]))) {
-                return { kind: "ready" as const, cursor: match[1] === "-" ? "" : match[1], token: match[2], partial: match[3] === "true" };
+            const [, cursor, token, partial] = /^ready ([A-Za-z0-9._-]+) (\S+) (true|false)\n$/.exec(result.stdout) ?? [];
+            if (result.code === 0 && cursor !== undefined && token !== undefined && (token === "-" || HOME_ID.test(token))) {
+                return { kind: "ready" as const, cursor: cursor === "-" ? "" : cursor, token, partial: partial === "true" };
             }
             // Older helpers can reject the known monitor invocation or return a different ready format.
             // Do not use such a response to present or acknowledge pending work.
@@ -644,7 +657,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         const input = await ownerInput(api, context);
         if (input === undefined || automaticInput(input.text)) return say("Posture unchanged: use an owner message in this conversation.", true);
         const key = "x.firstmate.runner-posture-enter";
-        const entered = await api.memo<Ran>(key, context) ?? await (async () => {
+        const entered = await api.memo<RunnerCommandRun>(key, context) ?? await (async () => {
             const result = await command(api.conversationId, claim, api, "branch-posture-enter", args, context);
             return result.kind === "ran" ? await api.memo(key, result, context) : undefined;
         })();
@@ -652,7 +665,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (args[0] === "away") await changeBranch(api.conversationId, claim, (old) => old && { ...old, processing: undefined });
         return say(`${entered.stdout.trim()}\nNo terminal daemon was started.`);
     };
-    const returnPosture = async (api: HookApi & EnvSource, claim: RunnerClaim, mode: "begin" | "check", context: Context) => {
+    const returnPosture = async (api: Pick<HookApi, "conversationId"> & EnvSource, claim: RunnerClaim, mode: "begin" | "check", context: Context) => {
         const result = await command(api.conversationId, claim, api, "branch-posture-return", [mode, randomUUID()], context);
         const clear = result.kind === "ran" && resultOk(result);
         const receipt = result.kind === "ran" ? `${result.stdout}\n${result.stderr}`.trim() : "The runner is unavailable.";
@@ -679,7 +692,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         const ran = await command(actor.main, actor.claim, env, "branch-prompt", [], context);
         return ran.kind === "ran" && resultOk(ran) ? ran.stdout : "This runner supervision session cannot verify its Firstmate home. Do not handle work.";
     };
-    const runBranchWake = async (runtime: BranchRuntime, claim: RunnerClaim, token: string, context: Context) => {
+    const runBranchWake = async (runtime: RunnerRuntime, claim: RunnerClaim, token: string, context: Context) => {
         const main = runtime.conversationId;
         const run = (op: string, ...args: string[]) => command(main, claim, runtime, op, args, context);
         const ok = resultOk;
@@ -711,8 +724,12 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 });
                 if (branch === undefined || !active(main, claim)) return "main";
                 const { key, model, thinking } = branch;
-                const start = () => linked.start(main, { title: BRANCH_TITLE, cwd: claim.home, message: "This is the Firstmate supervision session. No work is pending. Reply only with ready.",
-                    report: "none", ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }) }, key);
+                // Suppress reports for this child on the runner fork; upstream 0.31.1 does not have linked runners.
+                const request: Parameters<typeof linked.start>[1] & { report: "none" } = {
+                    title: BRANCH_TITLE, cwd: claim.home, message: "This is the Firstmate supervision session. No work is pending. Reply only with ready.",
+                    report: "none", ...(model === undefined ? {} : { model }), ...(thinking === undefined ? {} : { thinking }),
+                };
+                const start = () => linked.start(main, request, key);
                 const started = await start().catch(() => {
                     if (!active(main, claim)) throw new Error("owner authority changed during the supervision start");
                     return start();
@@ -791,7 +808,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         }
     };
 
-    const presentBranchOutcomes = async (runtime: BranchRuntime, claim: RunnerClaim, context: Context) => {
+    const presentBranchOutcomes = async (runtime: RunnerRuntime, claim: RunnerClaim, context: Context) => {
         const main = runtime.conversationId;
         const branch = (await load()).sessions[Number(main)]?.branch;
         if (branch === undefined || (branch.processing?.next ?? 0) > Date.now() || host.heldBack?.(main) !== undefined) return;
@@ -819,7 +836,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const old = task.state.checkpoint;
                 const next = await observe(id, task.input, runtime, "poll", [randomUUID(), old.cursor], context);
                 if (next.kind === "changed") {
-                    await runtime.commit(() => ({ status: "terminal", outcome: { status: "done", result: null } }), context);
+                    await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
                     noteHealth(id, { state: "paused", lastGood: old.lastGood, detail: "this conversation no longer owns the runner home." });
                     return;
                 }
@@ -888,7 +905,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                             return { status: "running", checkpoint: { ...checkpoint, delivery: { ...pending, attempt, requestId, retryAt: 0 } } };
                         }
                         bounded.abortSignal?.throwIfAborted();
-                        await conversation.submit(tx, {
+                        await admitInTask(conversation, tx, {
                             type: "input", whenBusy: "followUp", requestId,
                             content: `FIRSTMATE RUNNER WAKE: drain the current batch with ${RUNNER_TOOL}. This is an automatic notification, not a human message. Handle the shown records before acknowledging the exact receipt.`,
                             ...mainEntry(presented, "runner wake"),
@@ -902,6 +919,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 }
             },
         },
+        abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
     });
     const ensure = async (api: RunnerCommit, claim: RunnerClaim, context: Context) => {
         await api.commit(async (tx) => {
@@ -1001,7 +1019,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const record = result.body.trimEnd();
                 const [version, install, ownerHome, ownerId, generation] = record.split("\t");
                 if (version !== RUNNER_OWNER_VERSION || install !== installation || ownerHome !== homeId ||
-                    !/^[1-9][0-9]*$/.test(ownerId) || !HOME_ID.test(generation)) {
+                    ownerId === undefined || generation === undefined || !/^[1-9][0-9]*$/.test(ownerId) || !HOME_ID.test(generation)) {
                     return reply("The lock has a different owner. It was not changed.");
                 }
                 if (archive.get(id) === true) return undefined;
@@ -2335,20 +2353,16 @@ type BridgeRequest = {
 
 type BridgeResult = { ok: true; [key: string]: unknown } | { ok: false; code: string; error: string };
 
-type WorkerRuntime = Pick<TaskRuntime<unknown, { phase: string }, unknown, object>, "conversationId" | "conversation" | "context" | "snapshot">;
+type WorkerRuntime = Pick<RunnerRuntime, "conversationId" | "conversation" | "snapshot"> & Partial<Pick<RunnerRuntime, "context">>;
 type RunnerWorkerPort = { claim: RunnerClaim; call(op: string, args?: string[]): Promise<string> };
 type RunnerBridgeRequest = { request: BridgeRequest; task: string; current: WorkerRecord | null; lease?: string; error?: string };
 type RunnerBridge = RunnerBridgeRequest & { port: RunnerWorkerPort };
 
 const refuse = (code: string, error: string): BridgeResult => ({ ok: false, code, error });
 
-type LinkedRow = { address: string; busy?: boolean; archived?: boolean; failed?: string };
-type LinkedApi = {
-    start: (source: ConversationId, request: Record<string, string>, key: string) => Promise<{ session: ConversationId; address: string }>;
-    list: (source: ConversationId) => Promise<LinkedRow[]>;
-    stop?: (source: ConversationId, request: { to: string }, key: string) => Promise<{ busy: boolean }>;
-    archive?: (source: ConversationId, request: { to: string; archived?: boolean }, key: string) => Promise<{ archived: boolean; repeating?: number }>;
-};
+type LinkedSessions = Host["linkedSessions"];
+type LinkedRow = Awaited<ReturnType<LinkedSessions["list"]>>[number];
+type LinkedApi = Pick<LinkedSessions, "start" | "list"> & Partial<Pick<LinkedSessions, "stop" | "archive">>;
 
 /** Stop and archive a linked child, not its independent background jobs. Keep this as the Pocket cleanup boundary. */
 async function stopAndArchiveLinked(
@@ -2501,7 +2515,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
     web?.onDispose?.(() => disposed.abort());
     const requestFor = requests(host);
     const heldBack = (id: ConversationId) => (typeof host.heldBack === "function" ? host.heldBack(id) : undefined);
-    const linked = () => host.linkedSessions as unknown as LinkedApi | undefined;
+    const linked = (): LinkedApi | undefined => host.linkedSessions;
     /** Every known worker by its session id, loaded from the homes this server has served, so hooks work after a restart. */
     const bySession = new Map<number, WorkerRecord>();
     const homes = new Set<string>();
@@ -2872,7 +2886,8 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
             }
             case "capture": {
                 const lines = Number.isSafeInteger(request.lines) && (request.lines as number) > 0 ? (request.lines as number) : 40;
-                const view = await runtime.context(record.session as unknown as ConversationId, context);
+                const view = await runtime.context?.(record.session as unknown as ConversationId, context);
+                if (view === undefined) return refuse("unsupported", "Pi Durable did not provide access to the worker's context");
                 return { ok: true, text: transcriptText(view.messages as never, lines) };
             }
             case "state": {
@@ -3176,29 +3191,7 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
 }
 
 /** The slice of Pi Pocket's `web` this drop-in uses. Older apps omit `presentEntry`. */
-type PocketSurface = {
-    presentEntry?: (spec: { kind: string; label: string; userPrefix?: string }) => void;
-    client?: (entry: string, options?: { access?: string }) => void;
-    command?: (
-        name: string,
-        command: {
-            description: string;
-            scope: "global";
-            handler: (
-                args: string,
-                context: { signal?: AbortSignal },
-            ) => Promise<{ type: "toast"; level: "info" | "warning"; message: string }>;
-        },
-    ) => void;
-    route?: (
-        method: "GET",
-        path: string,
-        handle: () => unknown,
-        options?: { access?: string },
-    ) => void;
-    send?: (event: string, data?: unknown) => void;
-    onDispose?: (dispose: () => unknown) => void;
-};
+type PocketSurface = Partial<Pick<Web, "presentEntry" | "client" | "command" | "route" | "send" | "onDispose">>;
 
 /**
  * Register the two stored kinds and the operational prefix. False when this Pi Pocket has no presentation API, or the
@@ -3525,7 +3518,7 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                 if (branch?.processing?.through !== through) return say("Acknowledgement refused: this sequence was not presented in the current request.", true);
                 const marked = await runner.command(api.conversationId, claim, api, "branch-processed", [String(through)], context);
                 if (!runner.resultOk(marked)) return say("Acknowledgement refused: the runner did not confirm outcome processing.", true);
-                await runner.changeBranch(api.conversationId, claim, (old) => old?.processing?.through === through ? { ...old, processing: undefined } : old);
+                await runner.changeBranch(api.conversationId, claim, (old) => old !== undefined && old.processing?.through === through ? { ...old, processing: undefined } : old);
                 return say(`Processed runner outcomes through seq ${through}.`);
             }
             const checked = await checkHome(api, context);
@@ -3999,7 +3992,8 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     }
                     if (verdict.code !== 2) return undefined;
 
-                    return { continue: await encode(home, "turn-end-guard", `${GUARD_HEADER}${verdict.text}`) };
+                    // Pi 1.6 reads `continue` and ignores `kind`; Pi 1.7 declares the tagged result.
+                    return { kind: "continue" as const, continue: await encode(home, "turn-end-guard", `${GUARD_HEADER}${verdict.text}`) };
                 },
             }),
         ],

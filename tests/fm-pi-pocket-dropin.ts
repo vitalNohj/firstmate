@@ -1432,15 +1432,19 @@ async function readCalm(app: App, base: string) {
     return response.json();
 }
 
-const runnerCapable = existsSync(join(checkout, "src/runner/runner.ts")) && existsSync(join(checkout, "src/runner/secure-link.ts"));
+// Use the runner from this checkout, whether it lives in its own workspace or in the app's source tree.
+const runnerSource = ["packages/runner/src", "src/runner"].map((path) => join(checkout, path)).find((path) =>
+    existsSync(join(path, "runner.ts")) && existsSync(join(path, "secure-link.ts")));
+const runnerCapable = runnerSource !== undefined;
 
 async function runnerFixture(app: App, runnerHome: string, pathPrefix?: string) {
+    assert.ok(runnerSource, "the checkout must provide the runner sources");
     const server = await serveFixture(app);
-    const { linkInProcess } = await import(join(checkout, "src/runner/secure-link.ts"));
+    const { linkInProcess } = await import(join(runnerSource, "secure-link.ts"));
     const link = linkInProcess((request: unknown) => app.runners.redeem(request), app.runners.makeCode("Fixture laptop", owner(app).id).code);
     const runnerData = mkdtempSync(join(root, "runner-data-"));
     const source = `
-        import { Runner } from ${JSON.stringify(pathToFileURL(join(checkout, "src/runner/runner.ts")).href)};
+        import { Runner } from ${JSON.stringify(pathToFileURL(join(runnerSource, "runner.ts")).href)};
         const runner = new Runner({ link: JSON.parse(process.env.FIXTURE_LINK), cwd: process.cwd(), version: "test" });
         process.stdin.resume();
         process.stdin.once("end", () => void runner.stop());
