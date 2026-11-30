@@ -10,8 +10,9 @@
 # (FM_PI_POCKET_CHECKOUT, default ~/pi-pocket) and a Node.js that strips
 # TypeScript types (FM_PI_POCKET_NODE, else the first of the checkout's
 # service Node, ~/.local/opt/node/bin/node, and node on PATH that does).
-# Without that checkout or that Node, the app tests skip. It never touches
-# a live Pi Pocket data directory.
+# Without that checkout or that Node, the app tests skip. With the checkout's
+# TypeScript compiler and public types installed, also check the drop-in against
+# that Pocket and Pi Durable version. No test uses a live data directory.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -140,11 +141,33 @@ test_install_if_installed_refreshes_only_an_existing_copy() {
 
 # --- the drop-in in a Pi Pocket app ------------------------------------------
 
+test_types_against_checkout() {
+  local dir="$1" tsc="$CHECKOUT/node_modules/typescript/bin/tsc"
+  if [ ! -f "$tsc" ] || [ ! -f "$CHECKOUT/types/pocket.d.ts" ]; then
+    echo "skip: no Pocket public types or TypeScript compiler at $CHECKOUT"
+    return
+  fi
+  cp "$CHECKOUT/types/pocket.d.ts" "$dir/_pocket.d.ts"
+  cp "$DROPIN" "$dir/firstmate.ts"
+  cat > "$dir/tsconfig.json" <<'JSON'
+{
+  "compilerOptions": {
+    "target": "ES2024", "module": "NodeNext", "types": ["node"],
+    "strict": true, "noUncheckedIndexedAccess": true, "noEmit": true, "skipLibCheck": true
+  },
+  "files": ["firstmate.ts"]
+}
+JSON
+  "$NODE" "$tsc" -p "$dir" || fail "the drop-in does not type-check against $CHECKOUT"
+  pass "drop-in: type-checks against the checkout's Pocket and Pi Durable declarations"
+}
+
 test_dropin_in_pi_pocket() {
   local dir="$TMP_ROOT/app" rc
   mkdir -p "$dir/run"
   ln -s "$CHECKOUT/node_modules" "$dir/run/node_modules"
   printf '{"type":"module"}\n' > "$dir/run/package.json"
+  test_types_against_checkout "$dir/run"
   cp "$ROOT/tests/fm-pi-pocket-dropin.ts" "$dir/run/dropin.test.ts"
   mkdir -p "$dir/tmp"
   (cd "$dir/run" && TMPDIR="$dir/tmp" FM_PI_POCKET_CHECKOUT="$CHECKOUT" FM_PI_POCKET_BIN="$ROOT/bin" \

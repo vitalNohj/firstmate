@@ -2793,6 +2793,20 @@ They also checked bounded retries after a failed turn, separate inbox acknowledg
 The matching-path fixture simulates separate filesystems and rejects server fallback, but it does not verify a Mac installation.
 The runner did not start a native watcher, supervision session, or worker bridge, and the existing server-side regressions passed.
 
+### Pi Durable 1.6 and 1.7 compatibility
+
+Verified on 2026-11-30 with Node v24.21.0 on Linux 7.0.0-38-generic, using private Pi Pocket checkouts, temporary app data, and a scripted model.
+Both [Pocket regression scripts](../pi-pocket-backend.md#regression-entry-points) ran on each version.
+
+| Pi Pocket checkout | Pi Durable | Real-app cases (top-level) | Portable adapter |
+| --- | --- | --- | --- |
+| Fork `live`, 0.30.1 (`17583206`) | 1.6.0 | 61 passed, including 14 runner cases | Passed |
+| Upstream v0.31.1 (`c39b36c5`) | 1.7.0 | 47 passed; 14 runner cases skipped because upstream does not ship linked runners | Passed |
+
+The drop-in type-checked against both checkouts' Pocket and Pi Durable declarations.
+A separate task in each app admitted one input through the drop-in's transactional compatibility helper: `submit(tx, draft)` on Pi 1.6 and `admit(tx, draft)` on Pi 1.7.
+The turn-end guard continued once on each version.
+
 ## T3 Code
 
 ### Orchestrator V2 transport
