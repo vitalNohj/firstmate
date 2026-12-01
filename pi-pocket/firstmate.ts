@@ -2355,6 +2355,8 @@ type BridgeResult = { ok: true; [key: string]: unknown } | { ok: false; code: st
 
 type WorkerRuntime = Pick<RunnerRuntime, "conversationId" | "conversation" | "snapshot"> & Partial<Pick<RunnerRuntime, "context">>;
 type RunnerWorkerPort = { claim: RunnerClaim; call(op: string, args?: string[]): Promise<string> };
+type WorkerPathGrant = { path: string; access: "read" | "read-write" };
+type RunnerWorkerAccess = { extraFolders: readonly WorkerPathGrant[]; extraFiles: readonly WorkerPathGrant[] };
 type RunnerBridgeRequest = { request: BridgeRequest; task: string; current: WorkerRecord | null; lease?: string; error?: string };
 type RunnerBridge = RunnerBridgeRequest & { port: RunnerWorkerPort };
 
@@ -2362,7 +2364,10 @@ const refuse = (code: string, error: string): BridgeResult => ({ ok: false, code
 
 type LinkedSessions = Host["linkedSessions"];
 type LinkedRow = Awaited<ReturnType<LinkedSessions["list"]>>[number];
-type LinkedApi = Pick<LinkedSessions, "start" | "list"> & Partial<Pick<LinkedSessions, "stop" | "archive">>;
+type LinkedApi = Pick<LinkedSessions, "start" | "list"> & Partial<Pick<LinkedSessions, "stop" | "archive">> & {
+    readonly extraFoldersVersion?: 1;
+    readonly extraFilesVersion?: 1;
+};
 
 /** Stop and archive a linked child, not its independent background jobs. Keep this as the Pocket cleanup boundary. */
 async function stopAndArchiveLinked(
@@ -2743,17 +2748,20 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
     }
 
     /** Read-only admission checks shared by preflight and the actual start. */
-    function startApi(main: ConversationId): LinkedApi | BridgeResult {
+    function startApi(main: ConversationId, onRunner: boolean): LinkedApi | BridgeResult {
         const api = linked();
         if (typeof api?.start !== "function") return refuse("unsupported", "this Pi Pocket has no linked sessions, which Pocket workers need");
+        if (onRunner && (api.extraFoldersVersion !== 1 || api.extraFilesVersion !== 1)) {
+            return refuse("unsupported", "runner workers need Pi Pocket Extra folders and exact-file grants; update the Pi Pocket server and runner");
+        }
         const held = heldBack(main);
         if (held !== undefined) return refuse("held", `Pi Pocket holds this session back: ${held}`);
 
         return api;
     }
 
-    async function preflight(main: ConversationId, request: BridgeRequest): Promise<BridgeResult> {
-        const api = startApi(main);
+    async function preflight(main: ConversationId, request: BridgeRequest, onRunner: boolean): Promise<BridgeResult> {
+        const api = startApi(main, onRunner);
         if ("ok" in api) return api;
         const chosen = await selection(request.model, request.thinking);
 
@@ -2761,10 +2769,10 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
     }
 
     async function spawnWorker(home: string, main: ConversationId, request: BridgeRequest, runner?: RunnerBridge): Promise<BridgeResult> {
-        const api = startApi(main);
+        const api = startApi(main, runner !== undefined);
         if ("ok" in api) return api;
         const task = request.task;
-        if (!validTask(task)) return refuse("invalid", "spawn needs a valid task id");
+        if (!validTask(task) || (runner !== undefined && task !== runner.task)) return refuse("invalid", "spawn needs a valid task id");
         const cwd = typeof request.cwd === "string" ? request.cwd : "";
         if (!cwd.startsWith("/") || (runner === undefined ? !(await stat(cwd).catch(() => undefined))?.isDirectory() : runner.lease === undefined)) return refuse("invalid", `the worker folder ${cwd} is not a verified worktree`);
         const env = workerEnv(request.env, home);
@@ -2779,17 +2787,27 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
         const attempt = typeof request.attempt === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(request.attempt) ? request.attempt : request.id;
         const key = runner === undefined ? `firstmate-worker-${hash(home)}-${task}-${attempt}` :
             `fm-runner-worker-${hash(JSON.stringify([runner.port.claim.generation, task, runner.lease, existing?.key ?? "first"]))}`;
+        let access: RunnerWorkerAccess | undefined;
+        if (runner !== undefined) {
+            // The verified runner helper prepares the grants and saves the key before the first start call.
+            const intent = JSON.stringify({ task, lease: runner.lease, key });
+            try {
+                const prepared = await runner.port.call("worker-intent", [intent]);
+                const grants = prepared === "" ? undefined : JSON.parse(prepared) as RunnerWorkerAccess;
+                if (!Array.isArray(grants?.extraFolders) || !Array.isArray(grants.extraFiles)) {
+                    return refuse("unconfirmed-start", "Firstmate on the runner cannot confirm the worker's file grants; update its checkout");
+                }
+                access = { extraFolders: grants.extraFolders, extraFiles: grants.extraFiles };
+            } catch (error) {
+                return refuse("unconfirmed-start", (error as Error).message);
+            }
+        }
         const start = () => api.start(main, {
             title: typeof request.title === "string" && request.title !== "" ? request.title : `fm-${task}`,
             message: WORKER_FIRST_MESSAGE, cwd, model: chosen.model,
             ...(chosen.thinking === undefined ? {} : { thinking: chosen.thinking }),
+            ...access,
         }, key);
-        if (runner !== undefined) {
-            // Save the key before the first call, so a lost reply never lets the lease go early.
-            const intent = JSON.stringify({ task, lease: runner.lease, key });
-            try { await runner.port.call("worker-intent", [intent]); }
-            catch (error) { return refuse("unconfirmed-start", (error as Error).message); }
-        }
         let started: { session: ConversationId; address: string };
         try {
             started = await (runner === undefined ? start() : start().catch(start));
@@ -2850,7 +2868,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
             }
             return { ok: true, pocketVersion: host.pocketVersion ?? "", stop: stoppable };
         }
-        if (request.verb === "preflight") return preflight(main, request);
+        if (request.verb === "preflight") return preflight(main, request, runner !== undefined);
         if (request.verb === "spawn") return spawnWorker(home, main, request, runner);
         const record = runner === undefined ? await bySessionIn(home, request.session) : runner.current ?? undefined;
         if (record === undefined) {

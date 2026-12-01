@@ -112,6 +112,10 @@ This invokes the existing Firstmate lifecycle scripts on the runner, including t
 Only the `pi` harness is supported.
 Task records, worktrees, and leases stay on the runner; Pi Pocket stores a role binding for its hooks.
 The runner requires public linked-session start, list, stop, and archive, plus `commandEnv` for workers.
+Runner workers also need Pi Pocket Extra folders and exact-file grants on both the server and runner.
+In Pi Pocket's extension settings for Firstmate, the owner must enable **May give extra folders and files to sessions it starts** before starting workers.
+A runner worker gets read-write access to its own `data/<id>/`, `state/<id>.inbox/`, and `state/<id>.status`, and read-only access to `.agents/skills/` in the runner home.
+The whole `state/` directory is not granted, and server-side workers do not need these grants.
 Worker cleanup follows [Teardown](#teardown), with no retirement-only fallback on a runner.
 An unverified cleanup or an active lifecycle command prevents handoff to a new main session.
 
@@ -286,7 +290,7 @@ bin/fm-test-run.sh tests/fm-backend-pi-pocket.test.sh tests/fm-pi-pocket-dropin.
 [`tests/fm-pi-pocket-dropin.test.sh`](../tests/fm-pi-pocket-dropin.test.sh) runs the drop-in's side of the bridge in a real Pi Pocket app on temporary data directories with a scripted model.
 On a runner-capable checkout it links a separate temporary runner process.
 It checks local and runner homes, identical paths on separate filesystems, claim and startup, runner monitor delivery and acknowledgement, reconnect, archive and owner takeover, and the absence of a native watcher on the runner.
-The runner cases also exercise the linked supervision branch and the runner-local Pocket worker lifecycle.
+The runner cases also exercise the linked supervision branch and the runner-local Pocket worker lifecycle, including [task file access](verification/runtime-backends.md#runner-worker-task-file-access).
 It also verifies the shared Calm setting across a server restart.
 It covers wake-delivery faults on both sides of an arm close, resumed-grant refusal, parallel reports, concurrent home discovery, slow-request heartbeats, surviving-schedule refusal, the unfenced brief, the task environment with `FM_HOME` but no supervisor identity, worker tool inventories and forced-call refusals without changing main or supervision sessions, supervision commands and their restricted bridge access, read-only launch preflight, the seatbelts, trust, the model-list and spend refusals, the run events and their reconcile, interrupt, both teardowns, and the restart nudge.
 [`verification/runtime-backends.md`](verification/runtime-backends.md#pi-pocket-workers) records the dated results.

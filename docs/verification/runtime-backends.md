@@ -2807,6 +2807,46 @@ The drop-in type-checked against both checkouts' Pocket and Pi Durable declarati
 A separate task in each app admitted one input through the drop-in's transactional compatibility helper: `submit(tx, draft)` on Pi 1.6 and `admit(tx, draft)` on Pi 1.7.
 The turn-end guard continued once on each version.
 
+### Runner worker task file access
+
+Verified compatibility on 2026-12-01 with fork `live` (`f164ef3d`), Node v24.21.0, and Linux 7.0.0-38-generic, using temporary app data and a separate runner process.
+The runner launch refused without the grant APIs and left no task state or child session.
+The server-side worker still started in its worktree and received the task environment and brief.
+
+```sh
+FM_PI_POCKET_CHECKOUT=~/pi-pocket \
+FM_PI_POCKET_DROPIN_FILTER='runner scout completes|a Pocket worker is a linked session' \
+  systemd-run --user --scope -q --expand-environment=no -p CPUQuota=200% -- \
+  timeout 150 bash bin/fm-test-run.sh --jobs 1 tests/fm-pi-pocket-dropin.test.sh
+```
+
+```text
+ℹ Verified refusal on a checkout without both file-grant APIs.
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0
+```
+
+On the same date, the grant path passed in the Pi Pocket fork's pre-merge Extra folders and exact-file implementation (branch based on `1c53d799`), with the same Node and kernel.
+A real linked runner scout read its inbox and a skill, wrote its report, appended `done`, passed the scout completion gate, and released its lease after teardown.
+The ship worker read its inbox and appended to its status file.
+The scout's writes to another task's status file and to the read-only skill were refused, and both files retained their original contents.
+These are real-app checks with a scripted model, not a smoke test of an installed service.
+
+```sh
+FM_PI_POCKET_CHECKOUT="$POCKET_WITH_GRANTS" \
+FM_PI_POCKET_DROPIN_FILTER='runner scout completes|runner ship worker' \
+  systemd-run --user --scope -q --expand-environment=no -p CPUQuota=200% -- \
+  timeout 180 bash bin/fm-test-run.sh --jobs 1 tests/fm-pi-pocket-dropin.test.sh
+```
+
+```text
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0
+ℹ skipped 0
+```
+
 ## T3 Code
 
 ### Orchestrator V2 transport
