@@ -189,6 +189,39 @@ function next() {
   }
 }
 
+// Only the runner can verify these paths. Do not let Pi Pocket resolve a grant through a link to another task or home.
+function prepareWorkerAccess(task) {
+  const data = join(home, 'data', task);
+  const inbox = join(state, `${task}.inbox`);
+  const status = join(state, `${task}.status`);
+  const skills = join(home, '.agents', 'skills');
+  function checkDirectory(path, create = false) {
+    if (create && info(path) === undefined) mkdirSync(path, { mode: 0o700 });
+    if (info(path)?.isDirectory() !== true || realpathSync(path) !== path) {
+      refuse(`runner worker file access needs a real directory at ${path}`);
+    }
+  }
+  checkDirectory(data);
+  checkDirectory(skills);
+  checkDirectory(state);
+  checkDirectory(inbox, true);
+  checkDirectory(join(inbox, 'handled'), true);
+  try { writeFileSync(status, '', { flag: 'wx', mode: 0o600 }); }
+  catch (error) { if (error.code !== 'EEXIST') throw error; }
+  const entry = info(status);
+  if (entry?.isFile() !== true || entry.uid !== process.getuid() || entry.nlink !== 1) {
+    refuse(`runner worker file access needs a regular status file with no links at ${status}`);
+  }
+  return {
+    extraFolders: [
+      { path: data, access: 'read-write' },
+      { path: inbox, access: 'read-write' },
+      { path: skills, access: 'read' },
+    ],
+    extraFiles: [{ path: status, access: 'read-write' }],
+  };
+}
+
 function save(record) {
   const { task, cwd, session, address } = record;
   if (!validTask(task) || typeof cwd !== 'string' || typeof address !== 'string' || !Number.isSafeInteger(session) || session < 1 || record.runnerGeneration !== generation || record.main !== Number(main) || record.home !== home) refuse('invalid runner worker binding');
@@ -219,9 +252,11 @@ try {
       directory(intents, true);
       const old = json(intentPath(task));
       const current = mine(task);
-      if (old !== null && !(current?.archived === true && current.key === old.key)) {
-        if (old.lease !== lease || old.key !== key) refuse('a previous runner start is still unconfirmed; keep its lease');
-      } else write(intentPath(task), { task, lease, key });
+      const newIntent = old === null || (current?.archived === true && current.key === old.key);
+      if (!newIntent && (old.lease !== lease || old.key !== key)) refuse('a previous runner start is still unconfirmed; keep its lease');
+      const access = prepareWorkerAccess(task);
+      if (newIntent) write(intentPath(task), { task, lease, key });
+      print(access);
       break;
     }
     case 'worker-save': save(JSON.parse(args[0])); break;

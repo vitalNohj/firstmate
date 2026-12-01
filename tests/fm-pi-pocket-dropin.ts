@@ -1478,16 +1478,33 @@ async function runnerToolCall(app: App, id: unknown, action: string, args = {}) 
     return (await toolSaid(app, id)).at(-1)!;
 }
 
+async function runnerOrdinaryTool(app: App, id: unknown, name: string, args: Record<string, unknown>) {
+    await say(app, id, `runner ordinary tool: ${JSON.stringify({ name, args })}`);
+    return (await toolSaid(app, id)).at(-1)!;
+}
+
 const runnerReceipt = (text: string) => /^RUNNER_RECEIPT: (\S+)$/m.exec(text)?.[1];
 
+function enableRunnerWorkerGrants(app: App): boolean {
+    if (app.linkedSessions.extraFoldersVersion !== 1 || app.linkedSessions.extraFilesVersion !== 1) return false;
+    app.setExtensionExtraFolders(owner(app), "firstmate.ts", true);
+    return true;
+}
+
 function loseFirstLinkedStartReply(app: App, prefix: string, t: { after: (fn: () => void) => void }) {
-    const start = app.linkedSessions.start.bind(app.linkedSessions);
+    const linked = app.linkedSessions;
     const keys: string[] = [];
-    const probe = mock.method(app.linkedSessions, "start", async (...args: Parameters<typeof start>) => {
+    const loseReply = (start: typeof linked.start) => async (...args: Parameters<typeof start>) => {
         const reply = await start(...args);
-        if (typeof args[2] === "string" && args[2].startsWith(prefix) && keys.push(args[2]) === 1) throw new Error("fixture lost the first linked start reply");
+        if (args[2].startsWith(prefix) && keys.push(args[2]) === 1) throw new Error("fixture lost the first linked start reply");
         return reply;
-    });
+    };
+    const forExtension = linked.forExtension?.bind(linked);
+    const probe = forExtension === undefined ? mock.method(linked, "start", loseReply(linked.start.bind(linked))) :
+        mock.method(linked, "forExtension", (...args: Parameters<typeof forExtension>) => {
+            const api = forExtension(...args);
+            return { ...api, start: loseReply(api.start) };
+        });
     t.after(() => probe.mock.restore());
     return keys;
 }
@@ -1508,8 +1525,10 @@ test("a runner supervision branch handles a granted runner wake without using th
     const helper = join(bin, "..", "pi-pocket", "runner-supervision.sh");
     const trace = existsSync(helper) ? traceRunnerBranch(fmHome) : () => [];
     writeFileSync(join(fmHome, "config", "backend"), "pi-pocket\n");
-    const app = await open(mkdtempSync(join(root, "runner-supervision-")), true);
+    const app = await open(mkdtempSync(join(root, "runner-supervision-")), false);
     t.after(() => app.close());
+    const startKeys = loseFirstLinkedStartReply(app, "firstmate-runner-supervision-", t);
+    await app.setExtensionEnabled(owner(app), "firstmate.ts", true);
     const remote = await runnerFixture(app, fmHome);
     t.after(remote.close);
     await remote.connect();
@@ -1517,7 +1536,6 @@ test("a runner supervision branch handles a granted runner wake without using th
     await app.setSubagentModels(owner(app), ["faux/faux-1"]);
     await app.commands.configure(main, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
     const notices = runnerNotices(app, Number(main), t);
-    const startKeys = loseFirstLinkedStartReply(app, "firstmate-runner-supervision-", t);
     await say(app, main, "start the runner home: RUNNER BRANCH HANDLING FIXTURE");
     writeFileSync(join(fmHome, "state", "task-report.meta"), "project=fixture\nkind=ship\n");
     writeFileSync(join(fmHome, "state", "task-report.status"), "ready: RUNNER BRANCH ONLY\n");
@@ -1669,7 +1687,7 @@ test("runner quiet and away use the runner posture record and only authenticated
     assert.ok(systemPrompts.some((text) => text.includes("AUTOMATIC INPUT WHILE AWAY")), "the main prompt distinguishes away mode");
 });
 
-test("a runner main starts, steers, interrupts and tears down a worker through runner-local scripts", { skip: !runnerCapable, timeout: 240_000 }, async (t) => {
+test("a runner scout completes through task file grants, or refuses before launch without them", { skip: !runnerCapable, timeout: 240_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);
     rmSync(join(fmHome, "state", ".wake-queue"));
@@ -1677,7 +1695,17 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
     const trace = traceRunnerBranch(fmHome);
     for (const name of ["fm-branch-outcome.sh", "fm-arm-pretool-check.sh"]) copyFileSync(join(bin, name), join(fmHome, "bin", name));
     writeFileSync(join(fmHome, "config", "backend"), "pi-pocket\n");
-    const app = await open(mkdtempSync(join(root, "runner-workers-")), true);
+    const app = await open(mkdtempSync(join(root, "runner-workers-")), false);
+    const linked = app.linkedSessions;
+    let hasRepeatingSchedule = false;
+    const archive = linked.archive.bind(linked);
+    t.mock.method(linked, "archive", async (...args: Parameters<typeof archive>) => {
+        const result = await archive(...args);
+        return hasRepeatingSchedule ? { ...result, repeating: 1 } : result;
+    });
+    const startKeys = loseFirstLinkedStartReply(app, "fm-runner-worker-", t);
+    const fileGrants = enableRunnerWorkerGrants(app);
+    await app.setExtensionEnabled(owner(app), "firstmate.ts", true);
     const commands = mkdtempSync(join(root, "runner-commands-"));
     writeFileSync(join(commands, "lsof"), `#!/usr/bin/env bash\nif [ "$*" = '-a -d cwd -Fpn' ]; then touch "$HOME/fixture-process-scan"; exit 1; fi\nexport PATH="\${PATH#*:}"\nexec lsof "$@"\n`, { mode: 0o700 });
     const remote = await runnerFixture(app, fmHome, commands);
@@ -1703,9 +1731,17 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
     const monitoringHold = join(fmHome, "state", ".watch.lock");
     mkdirSync(monitoringHold);
     const run = (operation: string, args: string[]) => runnerToolCall(app, main, "worker", { operation, task, args });
-    const startKeys = loseFirstLinkedStartReply(app, "fm-runner-worker-", t);
+    const state = join(fmHome, "state");
+    const status = join(state, `${task}.status`);
+    const inbox = join(state, `${task}.inbox`);
     const launched = await run("spawn", [project, "--scout", "--model", "faux/faux-1"]);
-    assert.match(launched, /runner-worker/);
+    if (!fileGrants) {
+        assert.match(launched, /runner workers need Pi Pocket Extra folders and exact-file grants/);
+        assert.equal((await linked.list(main)).filter((row) => row.title === `fm-${task}`).length, 0);
+        assert.ok(!existsSync(status) && !existsSync(inbox) && !existsSync(join(state, `${task}.meta`)), "unsupported runner launch changes no task state");
+        t.diagnostic("Verified refusal on a checkout without both file-grant APIs.");
+        return;
+    }
     const record = workerRecord(fmHome, task);
     assert.ok(record?.session > 0, `the runner has the worker receipt: ${launched}`);
     assert.equal(startKeys.length, 2, "a lost reply exercised the worker start replay");
@@ -1721,13 +1757,35 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
     const steered = await run("send", ["work for a long time"]);
     assert.doesNotMatch(steered, /doorbell did not reach|error:/);
     assert.ok(lines(join(fmHome, "state", `${task}.inbox`, "001.msg")).some((line) => line.includes("work for a long time")), steered);
-    const linked = app.linkedSessions;
     const workerStatus = async () => (await linked.list(main)).find((row: { address: string }) => row.address === record.address);
     await until(async () => (await workerStatus())?.busy === true, "the worker's steer starts its turn");
     const interrupted = await run("control", ["interrupt"]);
     assert.equal((await workerStatus())?.busy, false, interrupted);
+    // The scout, not the fixture process, reads and writes through its real runner file tools.
+    const fileTool = (name: string, args: Record<string, unknown>) => runnerOrdinaryTool(app, record.session, name, args);
+    assert.match(await fileTool("read", { path: join(inbox, "001.msg") }), /work for a long time/);
+    const skill = join(fmHome, ".agents", "skills", "captain-hold-lifecycle", "SKILL.md");
+    const skillText = readFileSync(skill, "utf8");
+    assert.match(await fileTool("read", { path: skill }), /name: captain-hold-lifecycle/);
+    const report = join(fmHome, "data", task, "report.md");
+    await fileTool("write", { path: report, content: "Isolated scout report.\n" });
+    assert.equal(readFileSync(report, "utf8"), "Isolated scout report.\n");
+    const outside = join(state, "another-task.status");
+    writeFileSync(outside, "outside\n");
+    for (const [path, original] of [[outside, "outside\n"], [skill, skillText]]) {
+        const refused = await fileTool("write", { path, content: "not permitted\n" });
+        assert.match(refused, /not allowed|outside|denied|read.only/i);
+        assert.equal(readFileSync(path, "utf8"), original);
+    }
+    const working = `working [at=${Math.floor(Date.now() / 1000)}]: fixture worker started`;
+    await fileTool("write", { path: status, content: `${working}\n` });
+    // This is the existing no-open-decisions attestation, not a shell fallback for file access.
+    await say(app, record.session, 'run fixture command:\nFM_HOME="$FM_HOME" bash "$FM_HOME/bin/fm-captain-hold.sh" complete "$FM_TASK_ID" --none');
+    assert.match((await toolSaid(app, record.session)).at(-1)!, /fixture-exit=0/);
     await say(app, main, "RUNNER BRANCH WORKER FIXTURE: RUNNER BRANCH WORKER GO");
-    appendFileSync(join(fmHome, "state", `${task}.status`), `done [at=${Math.floor(Date.now() / 1000)}]: fixture worker work is ready\n`);
+    const done = `done [at=${Math.floor(Date.now() / 1000)}]: fixture worker work is ready`;
+    await fileTool("edit", { path: status, edits: [{ oldText: working, newText: `${working}\n${done}` }] });
+    assert.equal(readFileSync(status, "utf8"), `${working}\n${done}\n`);
     rmdirSync(monitoringHold);
     const branchNote = join(fmHome, "state", `${task}.inbox`, "002.msg");
     await until(() => existsSync(branchNote), "the granted branch steers only the named worker", LONG).catch(async (error) => {
@@ -1741,7 +1799,6 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
     assert.ok(!existsSync(join(fmHome, "state", "not-in-the-grant.inbox")));
     // Let the steered turn and its notifications settle before asking main to clean up.
     // An inbox write alone does not acknowledge either the status or turn-ended row.
-    const state = join(fmHome, "state");
     const lock = join(state, ".lock");
     const ended = () => fs.stat(join(state, `${task}.turn-ended`));
     await until(async () => {
@@ -1756,11 +1813,6 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
         assert.fail([String(error), ...trace(), ...notices(), ...lines(join(state, ".wake-queue"))].join("\n"));
     });
     mkdirSync(monitoringHold);
-    writeFileSync(join(fmHome, "data", task, "report.md"), "Isolated scout report.\n");
-    const inventory = spawnSync("bash", [join(fmHome, "bin", "fm-captain-hold.sh"), "complete", task, "--none"], {
-        cwd: fmHome, env: { ...process.env, FM_HOME: fmHome }, encoding: "utf8",
-    });
-    assert.equal(inventory.status, 0, inventory.stderr);
     function leasedToTask() {
         const pool = spawnSync("treehouse", ["status", "--json"], {
             cwd: project, env: { HOME: remote.runnerData, PATH: process.env.PATH }, encoding: "utf8", timeout: 5000,
@@ -1769,16 +1821,12 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
         return (JSON.parse(pool.stdout) as Array<{ path: string; status: string; lease_holder: string }>).some(
             (row) => row.path === record.cwd && row.status === "leased" && row.lease_holder === task);
     }
-    const archive = linked.archive.bind(linked);
-    const repeating = mock.method(linked, "archive", async (...args: Parameters<typeof archive>) => ({ ...await archive(...args), repeating: 1 }));
-    try {
-        const refused = await run("teardown", []);
-        assert.match(refused, /repeating schedule/);
-        assert.ok(leasedToTask() && existsSync(join(fmHome, "state", `${task}.meta`)), "unclean archive keeps the lease and task");
-        assert.notEqual(workerRecord(fmHome, task)?.archived, true, "unclean archive is not a cleanup receipt");
-    } finally {
-        repeating.mock.restore();
-    }
+    hasRepeatingSchedule = true;
+    const refused = await run("teardown", []);
+    assert.match(refused, /repeating schedule/);
+    assert.ok(leasedToTask() && existsSync(join(state, `${task}.meta`)), "unclean archive keeps the lease and task");
+    assert.notEqual(workerRecord(fmHome, task)?.archived, true, "unclean archive is not a cleanup receipt");
+    hasRepeatingSchedule = false;
     const closed = await run("teardown", []);
     assert.ok(!existsSync(join(fmHome, "state", `${task}.meta`)), `the runner task retired after verified archive: ${closed}`);
     assert.equal(workerRecord(fmHome, task)?.archived, true);
@@ -1786,7 +1834,7 @@ test("a runner main starts, steers, interrupts and tears down a worker through r
     assert.ok(!existsSync(join(remote.runnerData, "fixture-process-scan")), "runner cleanup does not scan the process table");
 });
 
-test("a runner retries a failed worker lifecycle notification without a new run", { skip: !runnerCapable, timeout: 120_000 }, async (t) => {
+test("a runner ship worker uses its task file grants and retries failed lifecycle notifications", { skip: !runnerCapable, timeout: 120_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);
     const state = join(fmHome, "state");
@@ -1809,6 +1857,11 @@ printf '%s %s\\n' "$phase" "$rc" >> "$2/../stub/idle-write-status"
 exit "$rc"
 `, { mode: 0o700 });
     const app = await open(mkdtempSync(join(root, "runner-notifications-")), true);
+    if (!enableRunnerWorkerGrants(app)) {
+        await app.close();
+        t.skip("this Pocket checkout cannot grant both folders and files to runner workers");
+        return;
+    }
     const remote = await runnerFixture(app, fmHome);
     t.after(async () => { await remote.close(); await app.close(); });
     await remote.connect();
@@ -1820,13 +1873,24 @@ exit "$rc"
     assert.equal(spawnSync("git", ["init", "-q", "-b", "main", project]).status, 0);
     assert.equal(spawnSync("git", ["-C", project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"]).status, 0);
     mkdirSync(join(fmHome, "data", task), { recursive: true });
-    writeFileSync(join(fmHome, "data", task, "brief.md"), "# Task\n\nCheck the fixture.\n");
+    writeFileSync(join(fmHome, "data", task, "brief.md"), "# Task\n\nCheck the fixture.\n\nDelivery contract: mode=local-only\n");
     await say(app, main, "start the runner home for a lifecycle notification test");
-    const launched = await runnerToolCall(app, main, "worker", { operation: "spawn", task, args: [project, "--scout", "--model", "faux/faux-1"] });
+    const launched = await runnerToolCall(app, main, "worker", { operation: "spawn", task, args: [project, "--mode", "local-only", "--yolo", "off", "--model", "faux/faux-1"] });
     const record = workerRecord(fmHome, task);
     assert.ok(record?.session > 0, launched);
     const ended = join(state, `${task}.turn-ended`);
     await until(() => workerRecord(fmHome, task)?.busy === false && existsSync(ended), "the initial worker turn to settle", LONG);
+    const note = "Check the ship worker's inbox.";
+    const sent = await runnerToolCall(app, main, "worker", { operation: "send", task, args: [note] });
+    assert.doesNotMatch(sent, /doorbell did not reach|error:/);
+    const inbox = join(state, `${task}.inbox`);
+    assert.ok((await runnerOrdinaryTool(app, record.session, "read", { path: join(inbox, "001.msg") })).includes(note));
+    const status = join(state, `${task}.status`);
+    const opening = `working [at=${Math.floor(Date.now() / 1000)}]: ship worker checked in`;
+    await runnerOrdinaryTool(app, record.session, "write", { path: status, content: `${opening}\n` });
+    const appended = `working [at=${Math.floor(Date.now() / 1000)}]: ship worker read its inbox`;
+    await runnerOrdinaryTool(app, record.session, "edit", { path: status, edits: [{ oldText: opening, newText: `${opening}\n${appended}` }] });
+    assert.equal(readFileSync(status, "utf8"), `${opening}\n${appended}\n`);
     await app.commands.submit(record.session, owner(app), { text: "work for a long time", requestId: crypto.randomUUID() });
     await until(() => workerRecord(fmHome, task)?.busy === true && busyRecord(fmHome, task)?.state === "busy", "the runner to record the busy worker", LONG);
 
