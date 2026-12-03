@@ -1843,6 +1843,76 @@ assert_contains "$out" '  reason: quota-axi --json returned an invalid snapshot'
 cp "$BASE_RULES" "$RULES"
 pass "schema 6: each candidate binds to its account row; schema 5 is unchanged"
 
+# --- Pocket proxy routes cannot borrow quota from a different credential -------
+POCKET_CONFIG="$TMP_ROOT/pocket-config"
+mkdir -p "$POCKET_CONFIG"
+printf 'pi-pocket\n' > "$POCKET_CONFIG/backend"
+POCKET_RULES="$POCKET_CONFIG/crew-dispatch.json"
+cat > "$POCKET_RULES" <<'JSON'
+{"rules":[{"when":"Implementation.","use":[
+  {"harness":"pi","model":"codex-lb-1m/claude-opus-5-5","provider":"claude","effort":"high"},
+  {"harness":"pi","model":"codex-lb-1m/gpt-6.2-sol","provider":"codex","effort":"max"}
+]}]}
+JSON
+POCKET_QUOTA="$TMP_ROOT/pocket-quota.json"
+# These are intake fixtures, not a Pocket feed. A hidden, stale or absent
+# proxy feed supplies no qualifying row even if an ambient account is measured.
+for scenario in claude-exhausted codex-exhausted different-credential hidden stale missing; do
+  jq --arg scenario "$scenario" '
+    .providers |= map(select(.provider == "claude" or .provider == "codex") |
+      .quotaSemantics.effectiveAvailability |= map(select(.scope == "all_models"))) |
+    .providers |= map(.provider as $provider | .quotaSemantics.effectiveAvailability[0] |=
+      if $scenario == ($provider + "-exhausted") then
+        .effectivePercentRemaining = 0 | .runway.status = "exhausted_now"
+      else .runway.status = "through_reset" end) |
+    if $scenario == "different-credential" then
+      .schemaVersion = 6 | .providers |= map(.accountKey = "default") |
+      .providers += [.providers[] | .accountKey = "codex-lb-1m"]
+    elif $scenario == "stale" then
+      .providers |= map(.state.status = "stale" | .quotaSemantics = {status:"unknown", effectiveAvailability:[]})
+    elif $scenario == "missing" then .providers = []
+    else . end
+  ' "$QUOTA" > "$POCKET_QUOTA"
+  reset_log
+  TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" QUOTA_AXI_FIXTURE="$POCKET_QUOTA" run code out err "$BRIEF"
+  expect_code 0 "$code" "Pocket $scenario exits 0"
+  assert_contains "$out" '  status: escalate' "Pocket $scenario cannot authorize a profile choice"
+  assert_contains "$out" '  reason: Pocket proxy quota is unknown' "Pocket $scenario names the missing evidence"
+  for candidate in 'claude-opus-5-5  provider=claude' 'gpt-6.2-sol  provider=codex'; do
+    assert_contains "$out" "candidate: pi:codex-lb-1m/$candidate  -> eligible, unranked: Pocket proxy route has no credential-bound quota read; runway and spendPriority unknown" "Pocket $scenario keeps $candidate unknown"
+  done
+  assert_not_contains "$out" '  profile:' "Pocket $scenario does not switch models"
+  assert_equals '--json' "$(cat "$LOG/quota-axi.calls")" "Pocket $scenario reads the typed snapshot once"
+
+  case "$scenario" in
+    claude-exhausted) expected='gpt-6.2-sol'; effort=max ;;
+    codex-exhausted) expected='claude-opus-5-5'; effort=high ;;
+    *) continue ;;
+  esac
+  # The same fixture *is* usable for the existing non-Pocket join.
+  TYPESAFE_API_KEY=$KEY FM_BACKEND=tmux FM_CONFIG_OVERRIDE="$POCKET_CONFIG" QUOTA_AXI_FIXTURE="$POCKET_QUOTA" run code out err "$BRIEF"
+  assert_contains "$out" '  status: clear' "non-Pocket $scenario still resolves"
+  assert_contains "$out" "  profile: --harness 'pi' --model 'codex-lb-1m/$expected' --effort '$effort'" "non-Pocket $scenario chooses the usable row"
+  assert_contains "$out" 'not eligible: runway exhausted_now at all_models' "non-Pocket $scenario vetoes the exhausted row"
+done
+
+# A rankable route in the same array cannot turn unknown Pocket proxy quota
+# into an automatic switch. The other route keeps its normal quota evidence.
+cp "$POCKET_RULES" "$TMP_ROOT/pocket-original-rules.json"
+jq '.rules[0].use[0].model = "codex-lb/claude-opus-5-5" | .rules[0].use[1].model = "openai-codex/gpt-6.2-sol"' "$TMP_ROOT/pocket-original-rules.json" > "$POCKET_RULES"
+TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" run code out err "$BRIEF"
+assert_contains "$out" '  status: escalate' 'a measured direct route does not bypass unknown Pocket proxy quota'
+assert_contains "$out" 'candidate: pi:codex-lb/claude-opus-5-5  provider=claude  -> eligible, unranked' 'both Pocket proxy route labels are covered'
+assert_contains "$out" 'candidate: pi:openai-codex/gpt-6.2-sol  provider=codex  scope=all_models  remaining=31%' 'a direct route keeps its existing quota evidence'
+assert_not_contains "$out" '  profile:' 'unknown Pocket proxy quota is not a reason to switch to a direct route'
+
+jq '.shared_quota = true' "$TMP_ROOT/pocket-original-rules.json" > "$POCKET_RULES"
+reset_log
+TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" run code out err "$BRIEF"
+assert_contains "$out" "  profile: --harness 'pi' --model 'codex-lb-1m/claude-opus-5-5' --effort 'high'" 'Pocket shared quota keeps declared order'
+assert_absent "$LOG/quota-axi.calls" 'Pocket shared quota does not perform a quota read'
+pass 'Pocket proxy dispatch separates missing quota from exhaustion and leaves other route evidence intact'
+
 # --- quota-axi is read exactly once --------------------------------------------
 reset_log
 write_response "$RESPONSE" rule_4 0.9
