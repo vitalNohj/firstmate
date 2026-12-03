@@ -10,6 +10,8 @@
  * Install it with Firstmate's bin/fm-pi-pocket-install.sh, then turn it on in Menu → Extensions.
  * Where Pi Pocket can present an extension's own inputs, /firstmate-calm toggles folding for all Firstmate inputs on
  * this server. The model still reads each one in full, and the supervision session's own prompts stay ordinary messages.
+ *
+ * @pocketExtraPaths
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
