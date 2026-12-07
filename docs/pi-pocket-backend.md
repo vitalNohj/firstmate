@@ -84,7 +84,9 @@ Existing away, quiet, catch-up, or native watcher state pauses automatic handlin
 Runner conversations keep their ordinary Pi Pocket tools, subject to Pi Pocket's settings and approvals.
 Only the bound owner conversation and its managed supervision session can use `fm_runner`, with different operations for each role.
 An automatic turn without person attribution does not change the owner, and turns attributed to another person do not inherit the owner's access.
-If Pocket reports that Firstmate on the runner is out of date, update the Firstmate checkout on that computer; the monitor checks again on its own.
+If Pocket reports that Firstmate on the runner is out of date, update the checkout on that computer.
+The monitor checks again on its own once the owner binding has been verified.
+If the server restarted before the runner update, the owner conversation verifies the updated helper on its next turn.
 Local server sessions do not need this marker and still use the existing supervision and worker backend.
 
 ### Runner wake handling

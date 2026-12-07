@@ -9,8 +9,8 @@
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
 # Verify the settled claim and delegate one finite operation while holding the claim mutex.
 # verify-owner only checks the existing claim. It does not claim, run startup, or check queue health.
-# worker-run waits up to 15 seconds for the lifecycle slot without holding the
-# claim mutex across waits. A slot timeout leaves the requested operation unstarted.
+# worker-run returns a bare busy receipt if it cannot reserve the lifecycle slot.
+# Pocket can retry that unstarted operation after rechecking its own authority.
 #
 # runner-owner.sh pi-pocket-runner-v1 recover <home> <installation-uuid> <home-uuid>
 #     <conversation> <generation-uuid>
@@ -71,7 +71,7 @@ export FM_HOME="$home"
 STATE="$home/state"
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$home/bin/fm-session-lock-lib.sh"
-declare -F fm_pocket_runner_lock_record >/dev/null || refuse invalid-home
+declare -F fm_pocket_runner_lock_record fm_pocket_runner_start_settled fm_pocket_runner_start_complete >/dev/null || refuse invalid-home
 fm_pocket_runner_uuid "$installation" && fm_pocket_runner_uuid "$home_id" && fm_pocket_runner_uuid "$generation" \
   && [[ "$conversation" =~ ^[A-Za-z0-9._:-]{1,128}$ ]] || exit 2
 valid_marker() {
@@ -103,21 +103,6 @@ valid_mutex_path() {
   fi
 }
 safe_mutex() { valid_mutex_path "$mutex" && valid_mutex_path "$mutex.steal"; }
-wait_worker_slot() {
-  local wait_seconds=15 deadline
-  deadline=$((SECONDS + wait_seconds))
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    if safe_mutex && fm_lock_try_acquire "$mutex"; then
-      [ "$(fm_pocket_runner_lock_record "$STATE")" = "$owner_line" ] || refuse changed
-      if [ ! -e "$slot" ] && [ ! -L "$slot" ]; then return; fi
-      # The current lifecycle script needs this mutex for its bridge calls.
-      fm_lock_release "$mutex"
-    fi
-    sleep 0.1
-  done
-  printf 'Timed out after %ss waiting for runner-worker-command; this operation did not start.\n' "$wait_seconds" >&2
-  exit 1
-}
 stage_dir=
 cleanup() {
   if [ -n "$stage_dir" ]; then
@@ -129,8 +114,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 case "$operation" in
-  worker-run) wait_worker_slot ;;
-  recover|poll) safe_mutex && fm_lock_try_acquire "$mutex" || refuse busy ;;
+  recover|poll|worker-run) safe_mutex && fm_lock_try_acquire "$mutex" || refuse busy ;;
   # Let a finite poll finish before claiming or comparing a predecessor.
   *) safe_mutex && fm_lock_acquire_wait_bounded "$mutex" 2 || refuse busy ;;
 esac
@@ -168,6 +152,7 @@ if [ "$operation" != claim ] && [ "$operation" != recover ]; then
       worker="$home/pi-pocket/runner-worker.mjs"
       [ -f "$worker" ] && [ ! -L "$worker" ] || refuse unavailable
       if [ "$operation" = worker-run ]; then
+        [ ! -e "$slot" ] && [ ! -L "$slot" ] || refuse busy
         if [ "$#" -eq 3 ]; then node "$worker" worker-authorize "$conversation" "$@" || exit 1; fi
         identity=$(fm_pid_identity "$$") || refuse unavailable
         if ! mkdir -m 700 -- "$slot"; then

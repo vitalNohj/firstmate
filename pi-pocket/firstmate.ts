@@ -234,6 +234,8 @@ const RUNNER_TOOL = "fm_runner";
 const RUNNER_KIND = "x.firstmate.runner-monitor";
 const RUNNER_POLL_MS = positive("FM_POCKET_RUNNER_POLL_MS", 15_000);
 const RUNNER_RETRY_MS = positive("FM_POCKET_RUNNER_RETRY_MS", 90_000);
+const RUNNER_WORKER_WAIT_MS = 15_000;
+const RUNNER_WORKER_TIMEOUT = `Timed out after ${RUNNER_WORKER_WAIT_MS / 1000}s waiting for runner-worker-command; this operation did not start.`;
 const RUNNER_NO_SUPERVISION = "Runner supervision is not enabled for this conversation.";
 const RUNNER_PROMPT = [
     "This is a Firstmate home on a linked computer.",
@@ -449,6 +451,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     const retiring = new Set<number>();
     const boundIds = new Set<number>();
     const health = new Map<number, RunnerHealth>();
+    const resumeUpdateNotice = new Set<number>();
     const inputWaiters = new Map<number, () => void>();
     const branches = new Map<number, number>();
     const requestFor = requests(host);
@@ -574,8 +577,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (previous?.state === next.state) return;
         host.notice?.(next.state === "healthy" ? "info" : "warning", `Firstmate runner monitoring ${next.state}${next.detail === undefined ? "." : `: ${next.detail}`}`, id);
     };
-    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context, timeout = HOME_COMMAND_MS): Promise<RunnerCommandResult> => {
-        const authorized = async () => sameClaim(await lookup(id), claim) && active(id, claim);
+    type WorkerAdmission = { deadline: number; grantCurrent?: () => Promise<boolean> };
+    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context,
+        timeout = HOME_COMMAND_MS, worker?: WorkerAdmission): Promise<RunnerCommandResult> => {
+        const authorized = async () => (worker?.grantCurrent === undefined || await worker.grantCurrent()) &&
+            sameClaim(await lookup(id), claim) && active(id, claim);
         if (!(await authorized())) return { kind: "paused" as const, detail: "return to this conversation as its owner to check the binding." };
         const checked = await checkHome(source, context);
         if (checked.kind === "unavailable") return { kind: "offline" as const };
@@ -584,6 +590,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         }
         const helper = await runnerHelper(checked, context);
         if (helper === undefined || !(await authorized())) return { kind: "paused" as const, detail: "the runner helper or its authority could not be verified." };
+        if (worker !== undefined && Date.now() >= worker.deadline) return { kind: "paused" as const, detail: RUNNER_WORKER_TIMEOUT };
         const argv = ["bash", helper, RUNNER_OWNER_VERSION, op, claim.home, claim.installation,
             claim.homeId, String(id), claim.generation, ...args] as const;
         let result = await checked.ops.exec(argv, {}, context, timeout);
@@ -633,19 +640,31 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             return result.stdout;
         },
     });
-    const workerCommand = async (runtime: BranchRuntime, claim: RunnerClaim, operation: string, task: string, args: string[], context: Context, grant?: string) => {
+    const workerCommand = async (runtime: BranchRuntime, claim: RunnerClaim, operation: string, task: string, args: string[], context: Context,
+        grant?: { token: string; current: () => Promise<boolean> }) => {
         const request = JSON.stringify({ operation, task, args });
         if (Buffer.byteLength(request) > 24_000) return say("Runner worker arguments are too large.", true);
         const token = randomUUID();
+        const admission = { deadline: Date.now() + RUNNER_WORKER_WAIT_MS, grantCurrent: grant?.current };
         const stop = new AbortController();
         const live = withAbortSignal(stop.signal, context);
         const port = workerPort(runtime.conversationId, claim, runtime, live);
         const serving = workers.serveRunner(runtime, live, port, token);
         try {
-            const result = await command(runtime.conversationId, claim, runtime, "worker-run", [token, request, ...(grant === undefined ? [] : [grant])], context, 180_000);
-            if (result.kind !== "ran") return say("Runner worker operation could not verify the home. Check the local task before retrying.", true);
-            const details = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
-            return resultOk(result) ? say(details || "Runner worker operation complete.") : say(`Runner worker operation refused${details === "" ? "." : `: ${details}`}`, true);
+            while (true) {
+                const result = await command(runtime.conversationId, claim, runtime, "worker-run", [token, request, ...(grant === undefined ? [] : [grant.token])], context, 180_000, admission);
+                if (result.kind === "paused" && result.detail === RUNNER_WORKER_TIMEOUT) return say(RUNNER_WORKER_TIMEOUT, true);
+                if (result.kind !== "ran") return say("Runner worker operation could not verify the home. Check the local task before retrying.", true);
+                // Retry only an explicit unstarted receipt. The next attempt rechecks Pocket authority.
+                if (result.code === 0 && result.stdout === "busy\n" && result.stderr === "") {
+                    const left = admission.deadline - Date.now();
+                    if (left <= 0) return say(RUNNER_WORKER_TIMEOUT, true);
+                    await pause(Math.min(left, 250), live.abortSignal ?? stop.signal);
+                    continue;
+                }
+                const details = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
+                return resultOk(result) ? say(details || "Runner worker operation complete.") : say(`Runner worker operation refused${details === "" ? "." : `: ${details}`}`, true);
+            }
         } finally {
             stop.abort();
             await serving.catch(() => undefined);
@@ -659,7 +678,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             return say("Runner supervision can steer, interrupt, exit, or clean up only a worker named in its active grant.", true);
         }
         const scoped = context.abortSignal === undefined ? port.context : withAbortSignal(context.abortSignal, port.context);
-        return workerCommand(port.runtime, actor.claim, operation, task, args, scoped, turn.token);
+        return workerCommand(port.runtime, actor.claim, operation, task, args, scoped, {
+            token: turn.token,
+            current: async () => branchCommands.get(Number(api.conversationId)) === port &&
+                (await branchActor(api.conversationId))?.branch?.turn?.token === turn.token,
+        });
     };
     const enterPosture = async (api: ToolExecutionApi & EnvSource, claim: RunnerClaim, args: string[], context: Context) => {
         const input = await ownerInput(api, context);
@@ -1098,7 +1121,13 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (helper === undefined || !ownerEligible(id, claim)) return undefined;
         const ran = await checked.ops.exec(["bash", helper, RUNNER_OWNER_VERSION, "verify-owner", claim.home, claim.installation,
             claim.homeId, String(id), claim.generation], {}, context);
-        if (ran.code !== 0 || ran.stdout !== "verified\n" || !sameClaim(await lookup(id), claim) || !ownerEligible(id, claim)) return undefined;
+        if (!sameClaim(await lookup(id), claim) || !ownerEligible(id, claim)) return undefined;
+        if (ran.code === 2 && ran.stdout === "" && ran.stderr === "" && !resumeUpdateNotice.has(Number(id))) {
+            host.notice?.("warning", `Firstmate runner monitoring paused: ${RUNNER_UPDATE_REQUIRED.detail}`, id);
+            resumeUpdateNotice.add(Number(id));
+        }
+        if (ran.code !== 0 || ran.stdout !== "verified\n") return undefined;
+        resumeUpdateNotice.delete(Number(id));
         attended.set(Number(id), claim);
         return claim;
     };

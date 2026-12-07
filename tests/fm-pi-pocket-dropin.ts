@@ -2379,6 +2379,15 @@ test("runner ownership survives app restart, refuses a concurrent main, and hand
     assert.equal(existsSync(seen), false);
     assert.equal(count(await userTexts(app, ownerId), RUNNER_WAKE), 0);
     writeFileSync(join(fmHome, "data", "captain.md"), "SECOND START SENTINEL\n");
+    const helper = join(fmHome, "pi-pocket", "runner-owner.sh");
+    const currentHelper = readFileSync(helper, "utf8");
+    // Simulate the server add-on updating before the runner checkout, as when the two run on different computers.
+    writeFileSync(helper, currentHelper.replace("  verify-owner) [", "  verify-owner) exit 2 ;;\n  verify-owner) ["));
+    const notices = runnerNotices(app, ownerId, t);
+    assert.match(await unattributedRunnerReport(app, ownerId) ?? "", /only the bound Firstmate runner owner/);
+    assert.ok(notices().some((notice) => /Firstmate on this computer is out of date/.test(notice)), "an unsupported ownership check tells the owner to update the runner");
+    assert.equal(existsSync(seen), false, "an unsupported check does not resume monitoring or grant authority");
+    writeFileSync(helper, currentHelper);
     await unattributedRunnerReport(app, ownerId);
     await until(() => existsSync(seen), "a report turn in the owner conversation resumes the same monitor");
     await until(async () => count(await userTexts(app, ownerId), RUNNER_WAKE) === 1, "the retained work wakes the verified owner");
@@ -2407,7 +2416,12 @@ test("runner ownership survives app restart, refuses a concurrent main, and hand
     assert.match(await runnerToolCall(app, rival, "ack", { receipt: priorReceipt }), /refused/i, "a successor cannot replay the retired generation's receipt");
     assert.ok(lines(join(state, ".wake-queue")).some((row) => row.includes("startup-gap.turn-ended")));
     const oldArgs = first.trimEnd().split("\t").slice(1);
-    assert.equal(callRunnerOwner(fmHome, "ack", oldArgs, priorReceipt).stdout, "changed\n", "a late tool on the retired owner cannot advance the queue");
+    await until(() => {
+        const result = callRunnerOwner(fmHome, "ack", oldArgs, priorReceipt);
+        if (result.stdout === "busy\n") return false;
+        assert.equal(result.stdout, "changed\n", "a late tool on the retired owner cannot advance the queue");
+        return true;
+    }, "the retired owner check to acquire the claim mutex");
 
     const next = await main();
     await say(app, next, `take over ${fixtureGeneration(first)}`);
@@ -2567,16 +2581,33 @@ test("runner helper pages records and refuses an incomplete or oversized drain",
     assert.equal(readFileSync(queue, "utf8"), row);
 });
 
-test("parallel runner worker sends wait and do not hold the claim mutex while waiting", { skip: !runnerCapable, timeout: 60_000 }, async () => {
+test("parallel runner worker sends wait without holding the claim mutex and recheck Pocket authority", { skip: !runnerCapable, timeout: 75_000 }, async (t) => {
     const fmHome = await home({ runner: true });
-    const fields = [crypto.randomUUID(), optIn(fmHome), "91", crypto.randomUUID()];
+    optIn(fmHome);
     const state = join(fmHome, "state");
     const lock = fixtureLock(fmHome);
+    const slot = join(lock, "runner-worker-command");
     rmSync(join(state, ".wake-queue"));
-    assert.match(callRunnerOwner(fmHome, "claim", fields).stdout, /^started\n/);
     copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
+    const app = await open(mkdtempSync(join(root, "runner-wait-worker-")), true);
+    const runner = await runnerFixture(app, fmHome);
+    t.after(async () => { await runner.close(); await app.close(); });
+    await runner.connect();
+    const id = (await app.commands.createSession(owner(app), { cwd: fmHome, runner: runner.link.id })).id;
+    await app.commands.configure(id, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
+    assert.match(await runnerToolCall(app, id, "status"), /^Runner monitoring:/);
+    const fields = fixtureOwner(fmHome).trimEnd().split("\t").slice(1);
     const release = join(fmHome, "stub", "release-send");
     const log = join(fmHome, "stub", "send-log");
+    const waitingLog = join(fmHome, "stub", "waiting-send");
+    const helper = join(fmHome, "pi-pocket", "runner-owner.sh");
+    renameSync(helper, `${helper}.real`);
+    writeFileSync(helper, `#!/usr/bin/env bash
+if [ "$2" = worker-run ] && [ -d ${JSON.stringify(slot)} ]; then
+    printf 'attempt\n' >> ${JSON.stringify(waitingLog)}
+fi
+exec bash ${JSON.stringify(`${helper}.real`)} "$@"
+`);
     writeFileSync(join(fmHome, "bin", "fm-send.sh"), `#!/usr/bin/env bash
 if [ "$2" = first ]; then
     printf 'first started\\n' >> ${JSON.stringify(log)}
@@ -2592,41 +2623,51 @@ printf '%s finished\\n' "$2" >> ${JSON.stringify(log)}
     mkdirSync(registry, { recursive: true, mode: 0o700 });
     for (const [task, session] of [["task-first", 100], ["task-second", 101]] as const) {
         writeFileSync(join(state, `${task}.meta`), `backend=pi-pocket\nproject=${fmHome}\nworktree=${fmHome}\npocket_session=${session}\n`);
-        writeFileSync(join(registry, `${task}.json`), JSON.stringify({ task, session, cwd: fmHome, home: fmHome, main: 91, runnerGeneration: fields[3] }));
+        writeFileSync(join(registry, `${task}.json`), JSON.stringify({ task, session, cwd: fmHome, home: fmHome, main: Number(id), runnerGeneration: fields[3] }));
     }
-    const send = (task: string, message: string) => new Promise<{ error: Error | null; stdout: string; stderr: string }>((resolve) => {
-        execFile("bash", [join(fmHome, "pi-pocket", "runner-owner.sh"), "pi-pocket-runner-v1", "worker-run", fmHome, ...fields,
-            crypto.randomUUID(), JSON.stringify({ operation: "send", task, args: [message] })],
+    const first = new Promise<void>((resolve, reject) => {
+        execFile("bash", [helper, "pi-pocket-runner-v1", "worker-run", fmHome, ...fields,
+            crypto.randomUUID(), JSON.stringify({ operation: "send", task: "task-first", args: ["first"] })],
         { cwd: fmHome, env: { HOME: fmHome, PATH: process.env.PATH }, timeout: 25_000 },
-        (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+        (error, stdout) => error || stdout !== "" ? reject(error ?? new Error(stdout)) : resolve());
     });
-    const first = send("task-first", "first");
     await until(() => lines(log).includes("first started"), "the first send to hold the worker slot", LONG);
-    let secondFinished = false;
-    const second = send("task-second", "second").finally(() => { secondFinished = true; });
+    const send = (message: string) => runnerToolCall(app, id, "worker", { operation: "send", task: "task-second", args: [message] });
+    const second = send("second");
     try {
-        await settle(800);
-        assert.match(callRunnerOwner(fmHome, "verify", fields).stdout, /^ready /, "the monitor can still acquire the claim mutex while both sends are pending");
-        assert.equal(secondFinished, false, "the second send waits instead of returning busy");
+        await until(() => lines(waitingLog).length >= 2, "Pocket to retry a contended send", LONG);
+        assert.match(callRunnerOwner(fmHome, "verify", fields).stdout, /^ready /, "the monitor can acquire the claim mutex while both sends are pending");
+        assert.deepEqual(lines(log), ["first started"]);
     } finally {
         writeFileSync(release, "");
         await Promise.all([first, second]);
     }
-    for (const result of await Promise.all([first, second])) {
-        assert.equal(result.error, null, result.stderr);
-        assert.equal(result.stdout, "");
-    }
+    assert.match(await second, /Runner worker operation complete/);
     const expected = ["first started", "first finished", "second finished"];
     assert.deepEqual(lines(log), expected);
-    const slot = join(lock, "runner-worker-command");
     assert.equal(existsSync(slot), false);
-    // An occupied slot that never clears must time out without touching it or starting the send.
+
     mkdirSync(slot, { mode: 0o700 });
-    const refused = await send("task-second", "too late");
-    assert.notEqual(refused.error, null);
-    assert.match(refused.stderr, /Timed out after 15s waiting for runner-worker-command; this operation did not start\./);
+    assert.match(await send("too late"), /Timed out after 15s waiting for runner-worker-command; this operation did not start\./);
     assert.deepEqual(lines(log), expected);
     assert.ok(existsSync(slot));
+
+    const attempts = lines(waitingLog).length;
+    const queued = send("revoked");
+    await until(() => lines(waitingLog).length > attempts, "the send to wait for the slot before revoking authority", LONG);
+    const person = owner(app).id;
+    const userById = app.config.userById.bind(app.config);
+    const role = t.mock.method(app.config, "userById", (key: string) => {
+        const user = userById(key);
+        return user?.id === person ? { ...user, role: "member" } : user;
+    });
+    try {
+        assert.match(await queued, /could not verify the home/);
+        rmdirSync(slot);
+        assert.deepEqual(lines(log), expected, "revoked authority stops the wait without starting the command");
+    } finally {
+        role.mock.restore();
+    }
 });
 
 test("runner helper fences legacy, unsafe and interrupted owners", { skip: !runnerCapable, timeout: 30_000 }, async () => {
@@ -2666,6 +2707,12 @@ test("runner helper fences legacy, unsafe and interrupted owners", { skip: !runn
     assert.match(saved[0], /^\.lock\.legacy-dead-[0-9]{8}T[0-9]{6}Z\./);
     assert.equal(readFileSync(join(fmHome, "state", saved[0]), "utf8"), legacy);
     assert.match(claimed.stdout, new RegExp(saved[0].replaceAll(".", "\\.")));
+    const library = join(fmHome, "bin", "fm-session-lock-lib.sh");
+    const currentLibrary = readFileSync(library, "utf8");
+    writeFileSync(library, `${currentLibrary}\nunset -f fm_pocket_runner_start_settled fm_pocket_runner_start_complete\n`);
+    assert.equal(callRunnerOwner(fmHome, "recover", first).stdout, "invalid-home\n", "partial updates cannot retire a settled lock");
+    assert.equal(fixtureOwner(fmHome), ["pi-pocket-runner-v1", ...first].join("\t") + "\n");
+    writeFileSync(library, currentLibrary);
     renameSync(lock, join(fmHome, "state", "initial-lock"));
     mkdirSync(lock);
     writeFileSync(owner, "unrecognized lock\n");
