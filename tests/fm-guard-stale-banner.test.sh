@@ -888,19 +888,30 @@ test_extension_handoff_keeps_queued_wake_warning() {
 }
 
 test_pocket_runner_uses_its_own_monitor() {
-  local dir home out
+  local dir home lock out row generation=32345678-1234-4234-8234-123456789abc
   dir=$(make_guard_case pocket-runner)
   home=$(case_home "$dir")
-  mkdir "$home/state/.lock"
+  lock="$home/state/.lock"
+  mkdir "$lock"
   printf '%s\t%s\t%s\t%s\t%s\n' pi-pocket-runner-v1 \
     12345678-1234-4234-8234-123456789abc 22345678-1234-4234-8234-123456789abc \
-    91 32345678-1234-4234-8234-123456789abc > "$home/state/.lock/owner"
-  printf '1700000000\t1\tsignal\ttask\tsignal: crewmate needs a decision\n' > "$home/state/.wake-queue"
+    91 "$generation" > "$lock/owner"
+  out=$(run_guard_case "$dir")
+  assert_contains "$out" 'Pocket runner startup is incomplete' 'an in-flight task needs supervision even with no queued wake'
+  assert_not_contains "$out" 'WATCHER DOWN' 'an incomplete runner claim is not a native watcher outage'
+  row=$'1700000000\t1\tsignal\ttask\tsignal: crewmate needs a decision'
+  printf '%s\n' "$row" > "$home/state/.wake-queue"
+  printf '%s\n' "$generation" > "$lock/settled"
+  out=$(run_guard_case "$dir")
+  assert_contains "$out" 'Pocket runner startup is incomplete' 'the settled marker alone is not a complete receipt'
+  assert_not_contains "$out" 'drain' 'an incomplete runner cannot drain queued wakes'
+  assert_equals "$row" "$(cat "$home/state/.wake-queue")" 'queued wakes must stay untouched'
+  printf 'startup digest\n' > "$lock/digest"
   out=$(run_guard_case "$dir")
   assert_not_contains "$out" 'WATCHER DOWN' 'a Pocket runner does not use a native watcher'
   assert_not_contains "$out" 'fm-wake-drain.sh' 'a raw drain would not have the runner receipt'
   assert_contains "$out" 'use fm_runner drain in the bound Pocket conversation' 'queued wakes still need attention'
-  pass 'fm-guard: a Pocket runner uses its own monitor and drain'
+  pass 'fm-guard: a Pocket runner uses its own monitor and drain once startup completes'
 }
 
 # The tolerance is scoped to the extension model alone. Every persistent-watcher

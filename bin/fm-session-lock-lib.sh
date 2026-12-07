@@ -1027,6 +1027,19 @@ fm_pocket_runner_lock_record() {  # <state> -> canonical owner line
   printf '%s\n' "$record"
 }
 
+# Startup can stop cleanly without producing a digest. Only a complete
+# receipt permits runner operations; it says nothing about monitor liveness.
+fm_pocket_runner_start_settled() {  # <state> <generation>
+  local settled="$1/.lock/settled"
+  [ -f "$settled" ] && [ ! -L "$settled" ] \
+    && cmp -s "$settled" <(printf '%s\n' "$2")
+}
+
+fm_pocket_runner_start_complete() {  # <state> <generation>
+  local digest="$1/.lock/digest"
+  fm_pocket_runner_start_settled "$1" "$2" && [ -f "$digest" ] && [ ! -L "$digest" ]
+}
+
 # A runner command must be below the live local holder of the same claim
 # mutex. A copied generation is not authority and this proof never grants
 # the ordinary PID-based supervisor identity.

@@ -143,11 +143,6 @@ retire() {
   mv "$lock" "$retired" || refuse unavailable
 }
 
-settled() {
-  [ -f "$lock/settled" ] && [ ! -L "$lock/settled" ] \
-    && cmp -s "$lock/settled" <(printf '%s\n' "$1")
-}
-
 workers_settled() {
   local worker="$home/pi-pocket/runner-worker.mjs"
   [ ! -e "$lock/runner-worker-command" ] && [ ! -L "$lock/runner-worker-command" ] || refuse busy
@@ -160,7 +155,7 @@ workers_settled() {
 valid_marker || refuse invalid-home
 if [ "$operation" != claim ] && [ "$operation" != recover ]; then
   [ "$(fm_pocket_runner_lock_record "$STATE")" = "$owner_line" ] || refuse changed
-  settled "$generation" && [ -f "$lock/digest" ] && [ ! -L "$lock/digest" ] || refuse incomplete
+  fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
   export FM_POCKET_RUNNER_COMMAND="$generation" FM_POCKET_RUNNER_HELPER_PID="$$"
   case "$operation" in
     verify-owner) printf 'verified\n'; exit 0 ;;
@@ -256,13 +251,13 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   owner=$(fm_pocket_runner_lock_record "$STATE") || refuse foreign
   if [ "$operation" = recover ]; then
     [ "$owner" = "$owner_line" ] || refuse changed
-    settled "$generation" && refuse changed
+    fm_pocket_runner_start_settled "$STATE" "$generation" && refuse changed
     retire "$owner"
     printf 'recovered\n'
     exit 0
   fi
   if [ "$owner" = "$owner_line" ]; then
-    settled "$generation" && [ -f "$lock/digest" ] && [ ! -L "$lock/digest" ] || refuse incomplete
+    fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
     printf 'started\n'
     head -c 49152 "$lock/digest"
     exit 0
@@ -273,7 +268,7 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   fi
   # Never retire another installation's lock, even with a supplied old record.
   case "$owner" in "$version"$'\t'"$installation"$'\t'"$home_id"$'\t'*) ;; *) refuse foreign ;; esac
-  settled "${owner##*$'\t'}" || refuse incomplete
+  fm_pocket_runner_start_settled "$STATE" "${owner##*$'\t'}" || refuse incomplete
   workers_settled "${owner##*$'\t'}"
 elif [ "$operation" = recover ] || [ -n "$previous" ]; then
   refuse changed
