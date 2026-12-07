@@ -234,6 +234,8 @@ const RUNNER_TOOL = "fm_runner";
 const RUNNER_KIND = "x.firstmate.runner-monitor";
 const RUNNER_POLL_MS = positive("FM_POCKET_RUNNER_POLL_MS", 15_000);
 const RUNNER_RETRY_MS = positive("FM_POCKET_RUNNER_RETRY_MS", 90_000);
+const RUNNER_WORKER_WAIT_MS = 15_000;
+const RUNNER_WORKER_TIMEOUT = `Timed out after ${RUNNER_WORKER_WAIT_MS / 1000}s waiting for runner-worker-command; this operation did not start.`;
 const RUNNER_NO_SUPERVISION = "Runner supervision is not enabled for this conversation.";
 const RUNNER_PROMPT = [
     "This is a Firstmate home on a linked computer.",
@@ -405,6 +407,7 @@ type RunnerPhase = ({ phase: "poll" } | { phase: "deliver" }) & {
 };
 type RunnerRuntime = TaskRuntime<RunnerClaim, RunnerPhase, null, object>;
 type RunnerCommandRun = { kind: "ran" } & Awaited<ReturnType<HomeOps["exec"]>>;
+const runnerOperationUnsupported = ({ code, stdout, stderr }: Omit<RunnerCommandRun, "kind">) => code === 2 && stdout === "" && stderr === "";
 type RunnerCommandResult = RunnerCommandRun | { kind: "paused"; detail: string } | { kind: "offline" };
 type RunnerHealth = { state: "healthy" | "offline" | "paused"; lastGood: number; detail?: string };
 type RunnerCommit = { readonly conversationId: ConversationId; commit(change: (tx: Tx) => Promise<undefined>, context: Context): Promise<unknown> };
@@ -437,7 +440,7 @@ function runnerOwner(installation: string, conversation: string, binding: Runner
     return [RUNNER_OWNER_VERSION, installation, binding.homeId, conversation, binding.generation].join("\t");
 }
 
-/** Only a current, directly authenticated input may authorize a runner startup or handoff. */
+/** A direct owner input can claim or hand off a home. Later turns can only resume the exact settled claim. */
 function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, web?: PocketSurface) {
     const path = typeof host.dataDir === "string" ? join(host.dataDir, "firstmate-runner-owners.json") : undefined;
     if (path === undefined || host.on === undefined) return undefined;
@@ -445,10 +448,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     const roots = new Map<number, string>();
     const inputs = new Map<string, RunnerInput>();
     const archive = new Map<number, boolean>();
-    const attended = new Set<number>();
+    const attended = new Map<number, RunnerClaim>();
     const retiring = new Set<number>();
     const boundIds = new Set<number>();
     const health = new Map<number, RunnerHealth>();
+    const resumeUpdateNotice = new Set<number>();
     const inputWaiters = new Map<number, () => void>();
     const branches = new Map<number, number>();
     const requestFor = requests(host);
@@ -519,6 +523,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (binding === undefined) return undefined;
         boundIds.add(Number(id));
         if (binding.retiring === true) retiring.add(Number(id));
+        if (binding.archived?.value === true && !archive.has(Number(id))) archive.set(Number(id), true);
         const { home, homeId, generation, person } = binding;
         if (typeof home !== "string" || typeof person !== "string" || !HOME_ID.test(homeId) || !HOME_ID.test(generation)) {
             throw new Error("invalid runner binding");
@@ -547,8 +552,15 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (next?.session !== undefined) branches.set(next.session, Number(main));
         return next;
     });
-    const active = (id: ConversationId, claim: RunnerClaim) => attended.has(Number(id)) && !retiring.has(Number(id)) && archive.get(Number(id)) !== true &&
-        host.roleOf?.(claim.person) === "owner" && host.requesterOf?.(id) === claim.person;
+    const ownerEligible = (id: ConversationId, claim: RunnerClaim) => {
+        if (retiring.has(Number(id)) || archive.get(Number(id)) === true || host.roleOf?.(claim.person) !== "owner" ||
+            typeof host.requesterOf !== "function") return false;
+        // Pocket's requester is attribution, not a session ID. An automatic input need not have one.
+        // A different identified person must not gain access to the bound owner's tools.
+        const requester = host.requesterOf(id);
+        return requester === undefined || requester === claim.person;
+    };
+    const active = (id: ConversationId, claim: RunnerClaim) => sameClaim(attended.get(Number(id)), claim) && ownerEligible(id, claim);
     const branchActor = async (id: ConversationId) => {
         const assigned = await branchOfRunner(id);
         if (assigned?.branch === undefined || assigned.branch.closed === true || archive.get(Number(id)) === true) return undefined;
@@ -566,8 +578,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (previous?.state === next.state) return;
         host.notice?.(next.state === "healthy" ? "info" : "warning", `Firstmate runner monitoring ${next.state}${next.detail === undefined ? "." : `: ${next.detail}`}`, id);
     };
-    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context, timeout = HOME_COMMAND_MS): Promise<RunnerCommandResult> => {
-        const authorized = async () => sameClaim(await lookup(id), claim) && active(id, claim);
+    type WorkerAdmission = { deadline: number; grantCurrent?: () => Promise<boolean> };
+    const command = async (id: ConversationId, claim: RunnerClaim, source: EnvSource, op: string, args: string[], context: Context,
+        timeout = HOME_COMMAND_MS, worker?: WorkerAdmission): Promise<RunnerCommandResult> => {
+        const authorized = async () => (worker?.grantCurrent === undefined || await worker.grantCurrent()) &&
+            sameClaim(await lookup(id), claim) && active(id, claim);
         if (!(await authorized())) return { kind: "paused" as const, detail: "return to this conversation as its owner to check the binding." };
         const checked = await checkHome(source, context);
         if (checked.kind === "unavailable") return { kind: "offline" as const };
@@ -576,10 +591,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         }
         const helper = await runnerHelper(checked, context);
         if (helper === undefined || !(await authorized())) return { kind: "paused" as const, detail: "the runner helper or its authority could not be verified." };
+        if (worker !== undefined && Date.now() >= worker.deadline) return { kind: "paused" as const, detail: RUNNER_WORKER_TIMEOUT };
         const argv = ["bash", helper, RUNNER_OWNER_VERSION, op, claim.home, claim.installation,
             claim.homeId, String(id), claim.generation, ...args] as const;
         let result = await checked.ops.exec(argv, {}, context, timeout);
-        if ((op.startsWith("branch-") || op === "worker-run") && result.code === 0 && result.stdout === "busy\n" && result.stderr === "" && await authorized()) {
+        if (op.startsWith("branch-") && result.code === 0 && result.stdout === "busy\n" && result.stderr === "" && await authorized()) {
             // A busy receipt means the helper did not start the operation. Do not retry a lost reply.
             result = await checked.ops.exec(argv, {}, context, timeout);
         }
@@ -603,7 +619,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             }
             // Older helpers can reject the known monitor invocation or return a different ready format.
             // Do not use such a response to present or acknowledge pending work.
-            if ((result.code === 2 && result.stdout === "" && result.stderr === "") ||
+            if (runnerOperationUnsupported(result) ||
                 (result.code === 0 && result.stdout.startsWith("ready "))) return RUNNER_UPDATE_REQUIRED;
             const flag = /^paused (\.[a-z0-9.-]+)\n$/.exec(result.stdout)?.[1];
             const detail = flag === undefined ? "the runner could not complete a bounded observation; work remains pending." : `existing local state (${flag}) prevents automatic handling.`;
@@ -625,19 +641,33 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             return result.stdout;
         },
     });
-    const workerCommand = async (runtime: BranchRuntime, claim: RunnerClaim, operation: string, task: string, args: string[], context: Context, grant?: string) => {
+    const workerCommand = async (runtime: BranchRuntime, claim: RunnerClaim, operation: string, task: string, args: string[], context: Context,
+        grant?: { token: string; current: () => Promise<boolean> }) => {
         const request = JSON.stringify({ operation, task, args });
         if (Buffer.byteLength(request) > 24_000) return say("Runner worker arguments are too large.", true);
         const token = randomUUID();
+        const admission = { deadline: Date.now() + RUNNER_WORKER_WAIT_MS, grantCurrent: grant?.current };
         const stop = new AbortController();
         const live = withAbortSignal(stop.signal, context);
         const port = workerPort(runtime.conversationId, claim, runtime, live);
         const serving = workers.serveRunner(runtime, live, port, token);
         try {
-            const result = await command(runtime.conversationId, claim, runtime, "worker-run", [token, request, ...(grant === undefined ? [] : [grant])], context, 180_000);
-            if (result.kind !== "ran") return say("Runner worker operation could not verify the home. Check the local task before retrying.", true);
-            const details = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
-            return resultOk(result) ? say(details || "Runner worker operation complete.") : say(`Runner worker operation refused${details === "" ? "." : `: ${details}`}`, true);
+            while (true) {
+                // Never use the legacy worker-run operation: an older helper can hold it open and start later.
+                const result = await command(runtime.conversationId, claim, runtime, "try-worker-run", [token, request, ...(grant === undefined ? [] : [grant.token])], context, 180_000, admission);
+                if (result.kind === "paused" && result.detail === RUNNER_WORKER_TIMEOUT) return say(RUNNER_WORKER_TIMEOUT, true);
+                if (result.kind !== "ran") return say("Runner worker operation could not verify the home. Check the local task before retrying.", true);
+                if (runnerOperationUnsupported(result)) return say("Firstmate on this computer is out of date. Update it before running worker commands.", true);
+                // Retry only an explicit unstarted receipt. The next attempt rechecks Pocket authority.
+                if (result.code === 0 && result.stdout === "busy\n" && result.stderr === "") {
+                    const left = admission.deadline - Date.now();
+                    if (left <= 0) return say(RUNNER_WORKER_TIMEOUT, true);
+                    await pause(Math.min(left, 250), live.abortSignal ?? stop.signal);
+                    continue;
+                }
+                const details = [result.stdout.trim(), result.stderr.trim()].filter(Boolean).join("\n");
+                return resultOk(result) ? say(details || "Runner worker operation complete.") : say(`Runner worker operation refused${details === "" ? "." : `: ${details}`}`, true);
+            }
         } finally {
             stop.abort();
             await serving.catch(() => undefined);
@@ -651,7 +681,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             return say("Runner supervision can steer, interrupt, exit, or clean up only a worker named in its active grant.", true);
         }
         const scoped = context.abortSignal === undefined ? port.context : withAbortSignal(context.abortSignal, port.context);
-        return workerCommand(port.runtime, actor.claim, operation, task, args, scoped, turn.token);
+        return workerCommand(port.runtime, actor.claim, operation, task, args, scoped, {
+            token: turn.token,
+            current: async () => branchCommands.get(Number(api.conversationId)) === port &&
+                (await branchActor(api.conversationId))?.branch?.turn?.token === turn.token,
+        });
     };
     const enterPosture = async (api: ToolExecutionApi & EnvSource, claim: RunnerClaim, args: string[], context: Context) => {
         const input = await ownerInput(api, context);
@@ -1066,7 +1100,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const digest = outcome.body + (Buffer.byteLength(outcome.body, "utf8") >= RUNNER_DIGEST_BYTES - 3 ? "\n[Runner startup digest reached its 48 KiB output limit.]" : "");
                 if (archive.get(id) === true || host.roleOf?.(input.person) !== "owner") return undefined;
                 const claim = { installation, home, homeId, generation: binding.generation, person: binding.person };
-                attended.add(id);
+                attended.set(id, claim);
                 const showDigest = takeover !== undefined || !health.has(id);
                 const backup = /^Saved dead legacy lock: (\.lock\.legacy-dead-[0-9]{8}T[0-9]{6}Z\.[a-f0-9-]{36})\n/.exec(digest)?.[1];
                 return { notice: `Firstmate home at ${JSON.stringify(home)}. This conversation owns the runner lock. Startup preview complete.${backup === undefined ? "" : ` Saved dead legacy lock as ${backup}.`}`,
@@ -1082,7 +1116,25 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             return reply("Runner ownership or startup is unavailable. No startup is reported.");
         }
     };
-    return { admit, isBound, lookup, canUseTool, command, observe, ensure, monitor, health, branchOfRunner, branchActor, changeBranch, runnerBranchPrompt, resultOk, workerCommand, branchWorkerCommand, enterPosture, returnPosture, postureRequest, load };
+    const resume = async (checked: Extract<HomeCheck, { kind: "preview" }>, id: ConversationId, context: Context) => {
+        const claim = await lookup(id);
+        if (claim === undefined || claim.home !== checked.home || claim.homeId !== checked.homeId || !ownerEligible(id, claim)) return undefined;
+        if (active(id, claim)) return claim;
+        const helper = await runnerHelper(checked, context);
+        if (helper === undefined || !ownerEligible(id, claim)) return undefined;
+        const ran = await checked.ops.exec(["bash", helper, RUNNER_OWNER_VERSION, "verify-owner", claim.home, claim.installation,
+            claim.homeId, String(id), claim.generation], {}, context);
+        if (!sameClaim(await lookup(id), claim) || !ownerEligible(id, claim)) return undefined;
+        if (runnerOperationUnsupported(ran) && !resumeUpdateNotice.has(Number(id))) {
+            host.notice?.("warning", `Firstmate runner monitoring paused: ${RUNNER_UPDATE_REQUIRED.detail}`, id);
+            resumeUpdateNotice.add(Number(id));
+        }
+        if (ran.code !== 0 || ran.stdout !== "verified\n") return undefined;
+        resumeUpdateNotice.delete(Number(id));
+        attended.set(Number(id), claim);
+        return claim;
+    };
+    return { admit, resume, isBound, lookup, canUseTool, command, observe, ensure, monitor, health, branchOfRunner, branchActor, changeBranch, runnerBranchPrompt, resultOk, workerCommand, branchWorkerCommand, enterPosture, returnPosture, postureRequest, load };
 }
 
 function runnerHealthText(health: RunnerHealth | undefined) {
@@ -3886,9 +3938,11 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     }
                     const checked = await checkHome(api as HookApi & EnvSource, context);
                     const preview = checked.kind === "preview" ? await runner?.admit(checked, api, context) : undefined;
+                    const verified = preview?.claim ?? (checked.kind === "preview" ?
+                        await runner?.resume(checked, api.conversationId, context).catch(() => undefined) : undefined);
                     const bound = await runner?.isBound(api.conversationId);
-                    if (runner !== undefined && preview?.claim !== undefined && typeof (api as unknown as RunnerCommit).commit === "function") {
-                        await runner.ensure(api as unknown as RunnerCommit, preview.claim, context).catch(() => undefined);
+                    if (runner !== undefined && verified !== undefined && typeof (api as unknown as RunnerCommit).commit === "function") {
+                        await runner.ensure(api as unknown as RunnerCommit, verified, context).catch(() => undefined);
                     }
                     const scoped = bound || checked.kind === "preview";
                     const runnerAllowed = bound && await runner?.canUseTool(api.conversationId);

@@ -5,9 +5,13 @@
 # Print a status line followed by an owner line (held) or digest (started).
 # Only pass a previous owner line for an observed archive or an explicit handoff.
 #
-# runner-owner.sh pi-pocket-runner-v1 <poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
+# runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
 # Verify the settled claim and delegate one finite operation while holding the claim mutex.
+# verify-owner only checks the existing claim. It does not claim, run startup, or check queue health.
+# try-worker-run returns a bare busy receipt if it cannot reserve the slot.
+# Pocket can retry that unstarted operation after rechecking its own authority.
+# The name distinguishes this from older helpers that can wait in worker-run.
 #
 # runner-owner.sh pi-pocket-runner-v1 recover <home> <installation-uuid> <home-uuid>
 #     <conversation> <generation-uuid>
@@ -30,6 +34,8 @@ case "$operation" in
   claim) [ "$#" -le 1 ] || exit 2; previous=${1:-} ;;
   recover) [ "$#" -eq 0 ] || exit 2 ;;
   branch-posture-enter) [ "$#" -ge 1 ] && [ "$#" -le 7 ] || exit 2 ;;
+  verify-owner) [ "$#" -eq 0 ] || exit 2 ;;
+  try-worker-run) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || exit 2; operation=worker-run ;;
   poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read|handoff-check|branch-*|worker-*) [ "$#" -le 3 ] || exit 2 ;;
   *) exit 2 ;;
 esac
@@ -67,7 +73,9 @@ export FM_HOME="$home"
 STATE="$home/state"
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$home/bin/fm-session-lock-lib.sh"
-declare -F fm_pocket_runner_lock_record >/dev/null || refuse invalid-home
+for predicate in fm_pocket_runner_lock_record fm_pocket_runner_start_settled fm_pocket_runner_start_complete; do
+  declare -F "$predicate" >/dev/null || refuse invalid-home
+done
 fm_pocket_runner_uuid "$installation" && fm_pocket_runner_uuid "$home_id" && fm_pocket_runner_uuid "$generation" \
   && [[ "$conversation" =~ ^[A-Za-z0-9._:-]{1,128}$ ]] || exit 2
 valid_marker() {
@@ -80,6 +88,7 @@ valid_marker || refuse invalid-home
 
 lock="$STATE/.lock"
 mutex="$STATE/.lock.acquire"
+slot="$lock/runner-worker-command"
 owner_line="$version"$'\t'"$installation"$'\t'"$home_id"$'\t'"$conversation"$'\t'"$generation"
 
 # The shared mutex uses a symlink to an adjacent private owner directory. Do
@@ -97,14 +106,7 @@ valid_mutex_path() {
     [ ! -e "$path" ]
   fi
 }
-if ! valid_mutex_path "$mutex" || ! valid_mutex_path "$mutex.steal"; then
-  refuse busy
-fi
-case "$operation" in
-  recover|poll) fm_lock_try_acquire "$mutex" || refuse busy ;;
-  # Let a finite poll finish before claiming or comparing a predecessor.
-  *) fm_lock_acquire_wait_bounded "$mutex" 2 || refuse busy ;;
-esac
+safe_mutex() { valid_mutex_path "$mutex" && valid_mutex_path "$mutex.steal"; }
 stage_dir=
 cleanup() {
   if [ -n "$stage_dir" ]; then
@@ -115,6 +117,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+case "$operation" in
+  recover|poll|worker-run) safe_mutex && fm_lock_try_acquire "$mutex" || refuse busy ;;
+  # Let a finite poll finish before claiming or comparing a predecessor.
+  *) safe_mutex && fm_lock_acquire_wait_bounded "$mutex" 2 || refuse busy ;;
+esac
 
 retire() {
   local old=$1 old_generation=${1##*$'\t'}
@@ -122,11 +129,6 @@ retire() {
   [ "$(fm_pocket_runner_lock_record "$STATE")" = "$old" ] || refuse changed
   [ ! -e "$retired" ] && [ ! -L "$retired" ] || refuse changed
   mv "$lock" "$retired" || refuse unavailable
-}
-
-settled() {
-  [ -f "$lock/settled" ] && [ ! -L "$lock/settled" ] \
-    && cmp -s "$lock/settled" <(printf '%s\n' "$1")
 }
 
 workers_settled() {
@@ -141,9 +143,10 @@ workers_settled() {
 valid_marker || refuse invalid-home
 if [ "$operation" != claim ] && [ "$operation" != recover ]; then
   [ "$(fm_pocket_runner_lock_record "$STATE")" = "$owner_line" ] || refuse changed
-  settled "$generation" && [ -f "$lock/digest" ] && [ ! -L "$lock/digest" ] || refuse incomplete
+  fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
   export FM_POCKET_RUNNER_COMMAND="$generation" FM_POCKET_RUNNER_HELPER_PID="$$"
   case "$operation" in
+    verify-owner) printf 'verified\n'; exit 0 ;;
     handoff-check)
       [ "$#" -eq 0 ] || exit 2
       workers_settled "$generation"
@@ -152,12 +155,15 @@ if [ "$operation" != claim ] && [ "$operation" != recover ]; then
     worker-*)
       worker="$home/pi-pocket/runner-worker.mjs"
       [ -f "$worker" ] && [ ! -L "$worker" ] || refuse unavailable
-      slot="$lock/runner-worker-command"
       if [ "$operation" = worker-run ]; then
+        [ ! -e "$slot" ] && [ ! -L "$slot" ] || refuse busy
         if [ "$#" -eq 3 ]; then node "$worker" worker-authorize "$conversation" "$@" || exit 1; fi
         identity=$(fm_pid_identity "$$") || refuse unavailable
-        mkdir -m 700 -- "$slot" || refuse busy
-        trap 'rm -f -- "$slot/holder" "$slot/scope"; rmdir -- "$slot"' EXIT
+        if ! mkdir -m 700 -- "$slot"; then
+          printf '%s\n' 'Could not create runner-worker-command; this operation did not start.' >&2
+          exit 1
+        fi
+        trap 'rm -f -- "$slot/holder" "$slot/scope"; rmdir -- "$slot"; cleanup' EXIT
         printf '%s\n%s\n' "$$" "$identity" > "$slot/holder"
         # The command waits for bridge requests to be served by bounded, separately verified calls.
         fm_lock_release "$mutex"
@@ -234,13 +240,17 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   owner=$(fm_pocket_runner_lock_record "$STATE") || refuse foreign
   if [ "$operation" = recover ]; then
     [ "$owner" = "$owner_line" ] || refuse changed
-    settled "$generation" && refuse changed
+    if fm_pocket_runner_start_settled "$STATE" "$generation"; then
+      refuse changed
+    else
+      case "$?" in 1) ;; *) refuse invalid-home ;; esac
+    fi
     retire "$owner"
     printf 'recovered\n'
     exit 0
   fi
   if [ "$owner" = "$owner_line" ]; then
-    settled "$generation" && [ -f "$lock/digest" ] && [ ! -L "$lock/digest" ] || refuse incomplete
+    fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
     printf 'started\n'
     head -c 49152 "$lock/digest"
     exit 0
@@ -251,7 +261,7 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   fi
   # Never retire another installation's lock, even with a supplied old record.
   case "$owner" in "$version"$'\t'"$installation"$'\t'"$home_id"$'\t'*) ;; *) refuse foreign ;; esac
-  settled "${owner##*$'\t'}" || refuse incomplete
+  fm_pocket_runner_start_settled "$STATE" "${owner##*$'\t'}" || refuse incomplete
   workers_settled "${owner##*$'\t'}"
 elif [ "$operation" = recover ] || [ -n "$previous" ]; then
   refuse changed
