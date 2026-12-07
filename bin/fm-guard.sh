@@ -44,7 +44,9 @@
 # branch's turn ends, and a successor cycle that closed on a newer wake mid-turn
 # is that host's normal gap), while the repair line names the primary's own arm
 # command, which under a supervision host's primary pin is the host itself or
-# the plain arm. Always exits 0: the guard warns, it never blocks.
+# the plain arm. A Pocket runner lock uses the drop-in's durable monitor, not
+# the native watcher or its beacon; the bound conversation checks that monitor.
+# Always exits 0: the guard warns, it never blocks.
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -181,9 +183,14 @@ sources=$FM_SUP_SOURCES
 checks=$FM_SUP_CHECKS
 needed=$FM_SUP_NEEDED
 beacon_desc=$FM_SUP_BEACON_DESC
-fm_watcher_supervision_verdict "$STATE" "$WATCH" "$GRACE" "$FM_HOME" "$FM_ROOT"
-watcher_healthy=$FM_WATCHER_VERDICT_OK
-watcher_down_reason=$FM_WATCHER_VERDICT_REASON
+runner_lock=false
+if fm_pocket_runner_lock_record "$STATE" >/dev/null; then
+  runner_lock=true
+else
+  fm_watcher_supervision_verdict "$STATE" "$WATCH" "$GRACE" "$FM_HOME" "$FM_ROOT"
+  watcher_healthy=$FM_WATCHER_VERDICT_OK
+  watcher_down_reason=$FM_WATCHER_VERDICT_REASON
+fi
 if [ "$needed" = false ]; then
   # Leave the unhealthy state (nothing riding on the watcher): clear so a later
   # work or X-mode need + stale combination is a fresh episode even if the
@@ -209,7 +216,7 @@ fi
 # bordered banner FIRST so it reads as an alarm, not a buried stderr line. Later
 # calls in the same episode get a one-line reminder only. The supervision branch
 # actor neither sees nor advances an episode (header).
-if [ "$GUARD_ACTOR" = branch ]; then
+if [ "$GUARD_ACTOR" = branch ] || "$runner_lock"; then
   :
 elif [ "$watcher_healthy" = false ]; then
   episode_key=$(fm_guard_stale_episode_key "$watcher_down_reason")
@@ -284,7 +291,11 @@ if "$queue_pending"; then
   if [ "$READ_ONLY" -eq 1 ]; then
     echo "WARNING: queued wakes pending - left untouched because this session lacks verified fleet-lock ownership." >&2
   elif [ "$GUARD_ACTOR" != branch ]; then
-    echo "WARNING: queued wakes pending - drain them with bin/fm-wake-drain.sh before anything else." >&2
+    if "$runner_lock"; then
+      echo 'WARNING: queued wakes pending - use fm_runner drain in the bound Pocket conversation.' >&2
+    else
+      echo "WARNING: queued wakes pending - drain them with bin/fm-wake-drain.sh before anything else." >&2
+    fi
   fi
 elif "$queue_branch_held"; then
   echo "NOTICE: wake rows held by the live supervision branch - it presents and acknowledges them; do not drain them from here." >&2

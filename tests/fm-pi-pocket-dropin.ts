@@ -275,6 +275,7 @@ const call = (name: string, args: Record<string, unknown>) =>
 /** Every system prompt the model was sent, its sections joined: Pi Durable sends them as system messages. */
 const systemPrompts: string[] = [];
 let failNextRunnerWake = false;
+let drainRunnerReportWake = false;
 const route = (request: unknown) => {
     const sections = (request as { messages: { role: string; sections?: Record<string, string> }[] }).messages
         .filter((message) => message.role === "system")
@@ -290,7 +291,8 @@ const route = (request: unknown) => {
         if (message.role !== "user") return true;
         const text = lastText({ messages: [message] }).text;
 
-        return !text.startsWith("\u2063FIRSTMATE_OP: v1 session-start: ") && !/^(?:\[from: [^\]\n]+\]\s*)?\[via linked session(?:\s|\])/.test(text);
+        return !text.startsWith("\u2063FIRSTMATE_OP: v1 session-start: ") && (text.includes("runner report fixture status") ||
+            !/^(?:\[from: [^\]\n]+\]\s*)?\[via linked session(?:\s|\])/.test(text));
     });
     // A new linked session can have no input except its linked-message carrier.
     const { role, text } = tail < 0 ? { role: "user", text: "" } : lastText({ messages: all.slice(0, tail + 1) });
@@ -324,6 +326,10 @@ const route = (request: unknown) => {
             return call("fm_runner", { action: "ack", receipt: token });
         }
     }
+    if (role === "toolResult" && drainRunnerReportWake && text.includes("runner-report-pending.turn-ended")) {
+        const receipt = runnerReceipt(text);
+        if (receipt !== undefined) return call("fm_runner", { action: "ack", receipt });
+    }
     if (role === "toolResult") return fauxAssistantMessage([fauxText("noted the tool result")]);
     if (text.startsWith("/afk")) return call("fm_posture_pocket", { mode: "away", words: text.slice(4).trim() });
     if (text === "/quiet") return call("fm_posture_pocket", { mode: "quiet" });
@@ -332,10 +338,12 @@ const route = (request: unknown) => {
         return call("bash", { command: `${text.slice("run fixture command:\n".length)}\nrc=$?\nprintf '\\nfixture-exit=%s\\n' "$rc"` });
     }
     if (text.startsWith("runner fixture tool: ")) return call("fm_runner", JSON.parse(text.slice("runner fixture tool: ".length)));
+    if (text.includes("[via linked session ") && text.includes("runner report fixture status")) return call("fm_runner", { action: "status" });
     if (text.startsWith("runner ordinary tool: ")) {
         const { name, args } = JSON.parse(text.slice("runner ordinary tool: ".length));
         return call(name, args);
     }
+    if (text.startsWith(RUNNER_WAKE) && drainRunnerReportWake) return call("fm_runner", { action: "drain" });
     if (text.startsWith(RUNNER_WAKE) && failNextRunnerWake) {
         failNextRunnerWake = false;
         return fauxAssistantMessage([], { stopReason: "error", errorMessage: "fixture runner wake turn failed" });
@@ -2266,6 +2274,60 @@ function callRunnerOwner(home: string, operation: string, fields: string[], extr
     });
 }
 
+// Submit through Durable, as an automatic input with no current human attribution. The normal Pocket
+// linked-session path can keep owner attribution; the same report in this form must not need it.
+async function unattributedRunnerReport(app: App, id: number) {
+    const conversation = (await app.harness.conversation(id, context))!;
+    const before = (await toolSaid(app, id)).length;
+    const report = await conversation.submit({ type: "input", whenBusy: "followUp", requestId: crypto.randomUUID(),
+        content: "[via linked session session-fixture] <linked-session-message>runner report fixture status</linked-session-message>" }, context);
+    await report.wait(context);
+    assert.equal(app.attribution.requesterOf(id), undefined, "the automatic input did not inherit the captain's requester ID");
+    const results = await toolSaid(app, id);
+    assert.equal(results.length, before + 1, "the report itself exercised fm_runner");
+    return results.at(-1);
+}
+
+for (const compact of [false, true]) {
+    test(`a runner report without a requester keeps owner authority${compact ? " after compaction" : ""}`, { skip: !runnerCapable, timeout: 60_000 }, async (t) => {
+        const fmHome = await home({ runner: true });
+        optIn(fmHome);
+        rmSync(join(fmHome, "state", ".wake-queue"));
+        const app = await open(mkdtempSync(join(root, "runner-report-owner-")), true);
+        const runner = await runnerFixture(app, fmHome);
+        t.after(async () => { await runner.close(); await app.close(); });
+        await runner.connect();
+        const main = async () => {
+            const id = (await app.commands.createSession(owner(app), { cwd: fmHome, runner: runner.link.id })).id;
+            await app.commands.configure(id, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
+            return id;
+        };
+        const id = await main();
+        assert.match(await runnerToolCall(app, id, "status"), /^Runner monitoring:/);
+        const original = fixtureOwner(fmHome);
+        if (compact) {
+            app.settings.getCompactionSettings = () => ({ enabled: true, reserveTokens: 16384, keepRecentTokens: 0 }) as never;
+            const conversation = (await app.harness.conversation(id, context))!;
+            const task = await conversation.compact(undefined, context);
+            const completed = await app.harness.waitForTask(task, context);
+            assert.ok(completed.state.outcome.result.submissionId, "the compaction placed a summary");
+        }
+        assert.match(await unattributedRunnerReport(app, id) ?? "", /^Runner monitoring:/);
+        const foreign = await main();
+        assert.match(await unattributedRunnerReport(app, foreign) ?? "", /only the bound Firstmate runner owner/);
+        assert.equal(fixtureOwner(fmHome), original, "an automatic turn in another session cannot claim or take over the home");
+        if (!compact) {
+            const state = join(fmHome, "state");
+            drainRunnerReportWake = true;
+            t.after(() => { drainRunnerReportWake = false; });
+            writeFileSync(join(state, "runner-report-pending.turn-ended"), "work pending after the report\n");
+            await until(async () => (await toolSaid(app, id)).some((text) => /acknowledged runner wake/i.test(text)), "the monitor to wake main and main to drain and acknowledge", LONG);
+            assert.deepEqual(lines(join(state, ".wake-queue")), []);
+            assert.equal(await watchTask(app, id), undefined, "runner supervision never starts a native watcher");
+        }
+    });
+}
+
 test("runner ownership survives app restart, refuses a concurrent main, and hands off only on archive or explicit owner input", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);
@@ -2317,8 +2379,8 @@ test("runner ownership survives app restart, refuses a concurrent main, and hand
     assert.equal(existsSync(seen), false);
     assert.equal(count(await userTexts(app, ownerId), RUNNER_WAKE), 0);
     writeFileSync(join(fmHome, "data", "captain.md"), "SECOND START SENTINEL\n");
-    await say(app, ownerId, "resume after reconnect and restart");
-    await until(() => existsSync(seen), "the owner's return resumes the same monitor");
+    await unattributedRunnerReport(app, ownerId);
+    await until(() => existsSync(seen), "a report turn in the owner conversation resumes the same monitor");
     await until(async () => count(await userTexts(app, ownerId), RUNNER_WAKE) === 1, "the retained work wakes the verified owner");
     const presented = await runnerToolCall(app, ownerId, "drain");
     const priorReceipt = runnerReceipt(presented);
@@ -2503,6 +2565,68 @@ test("runner helper pages records and refuses an incomplete or oversized drain",
     assert.equal(runnerReceipt(large.stdout), undefined);
     assert.notEqual(run("ack", overflow).status, 0);
     assert.equal(readFileSync(queue, "utf8"), row);
+});
+
+test("parallel runner worker sends wait and do not hold the claim mutex while waiting", { skip: !runnerCapable, timeout: 60_000 }, async () => {
+    const fmHome = await home({ runner: true });
+    const fields = [crypto.randomUUID(), optIn(fmHome), "91", crypto.randomUUID()];
+    const state = join(fmHome, "state");
+    const lock = fixtureLock(fmHome);
+    rmSync(join(state, ".wake-queue"));
+    assert.match(callRunnerOwner(fmHome, "claim", fields).stdout, /^started\n/);
+    copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
+    const release = join(fmHome, "stub", "release-send");
+    const log = join(fmHome, "stub", "send-log");
+    writeFileSync(join(fmHome, "bin", "fm-send.sh"), `#!/usr/bin/env bash
+if [ "$2" = first ]; then
+    printf 'first started\\n' >> ${JSON.stringify(log)}
+    for ((i=0; i<200; i++)); do
+        [ ! -f ${JSON.stringify(release)} ] || break
+        sleep 0.05
+    done
+    [ -f ${JSON.stringify(release)} ] || exit 1
+fi
+printf '%s finished\\n' "$2" >> ${JSON.stringify(log)}
+`, { mode: 0o700 });
+    const registry = join(state, "pocket-bridge", "workers");
+    mkdirSync(registry, { recursive: true, mode: 0o700 });
+    for (const [task, session] of [["task-first", 100], ["task-second", 101]] as const) {
+        writeFileSync(join(state, `${task}.meta`), `backend=pi-pocket\nproject=${fmHome}\nworktree=${fmHome}\npocket_session=${session}\n`);
+        writeFileSync(join(registry, `${task}.json`), JSON.stringify({ task, session, cwd: fmHome, home: fmHome, main: 91, runnerGeneration: fields[3] }));
+    }
+    const send = (task: string, message: string) => new Promise<{ error: Error | null; stdout: string; stderr: string }>((resolve) => {
+        execFile("bash", [join(fmHome, "pi-pocket", "runner-owner.sh"), "pi-pocket-runner-v1", "worker-run", fmHome, ...fields,
+            crypto.randomUUID(), JSON.stringify({ operation: "send", task, args: [message] })],
+        { cwd: fmHome, env: { HOME: fmHome, PATH: process.env.PATH }, timeout: 25_000 },
+        (error, stdout, stderr) => resolve({ error, stdout, stderr }));
+    });
+    const first = send("task-first", "first");
+    await until(() => lines(log).includes("first started"), "the first send to hold the worker slot", LONG);
+    let secondFinished = false;
+    const second = send("task-second", "second").finally(() => { secondFinished = true; });
+    try {
+        await settle(800);
+        assert.match(callRunnerOwner(fmHome, "verify", fields).stdout, /^ready /, "the monitor can still acquire the claim mutex while both sends are pending");
+        assert.equal(secondFinished, false, "the second send waits instead of returning busy");
+    } finally {
+        writeFileSync(release, "");
+        await Promise.all([first, second]);
+    }
+    for (const result of await Promise.all([first, second])) {
+        assert.equal(result.error, null, result.stderr);
+        assert.equal(result.stdout, "");
+    }
+    const expected = ["first started", "first finished", "second finished"];
+    assert.deepEqual(lines(log), expected);
+    const slot = join(lock, "runner-worker-command");
+    assert.equal(existsSync(slot), false);
+    // An occupied slot that never clears must time out without touching it or starting the send.
+    mkdirSync(slot, { mode: 0o700 });
+    const refused = await send("task-second", "too late");
+    assert.notEqual(refused.error, null);
+    assert.match(refused.stderr, /Timed out after 15s waiting for runner-worker-command; this operation did not start\./);
+    assert.deepEqual(lines(log), expected);
+    assert.ok(existsSync(slot));
 });
 
 test("runner helper fences legacy, unsafe and interrupted owners", { skip: !runnerCapable, timeout: 30_000 }, async () => {

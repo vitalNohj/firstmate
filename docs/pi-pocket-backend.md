@@ -60,7 +60,8 @@ It scans a bounded page of local status updates and turn-end records and notifie
 It does not start a native watcher, write a native heartbeat, or run GitHub or Relay checks.
 No work is monitored while the runner is offline or asleep.
 It checks again after the runner reconnects, without a new message and without rerunning startup.
-After the server restarts or the extension reloads, send a direct owner message in the same conversation to verify the binding and resume monitoring.
+After the server restarts or the extension reloads, the same conversation verifies its settled binding and resumes monitoring on its next turn, including a turn started by a worker report.
+A new claim or handoff still requires a direct owner message.
 A lost link, elapsed time, server restart, or removal of the opt-in does not clear the lock.
 The add-on never falls back to server files, even if two computers use the same path.
 
@@ -81,7 +82,8 @@ Pocket shows a notice when monitoring becomes healthy, paused, or offline.
 Use `fm_runner` with `action: "status"` to check monitoring; `fm-inbox.sh ready` does not infer live readiness from the lock.
 Existing away, quiet, catch-up, or native watcher state pauses automatic handling and is not changed by the pilot.
 Runner conversations keep their ordinary Pi Pocket tools, subject to Pi Pocket's settings and approvals.
-Only the bound owner and its managed supervision session can use `fm_runner`, with different operations for each role.
+Only the bound owner conversation and its managed supervision session can use `fm_runner`, with different operations for each role.
+An automatic turn without person attribution does not change the owner, and turns attributed to another person do not inherit the owner's access.
 If Pocket reports that Firstmate on the runner is out of date, update the Firstmate checkout on that computer; the monitor checks again on its own.
 Local server sessions do not need this marker and still use the existing supervision and worker backend.
 
@@ -109,6 +111,7 @@ The runner uses the existing return procedure without starting a terminal daemon
 The bound main uses `fm_runner` with `action: "worker"`, an `operation` of `spawn`, `send`, `control`, or `teardown`, the task ID as `task`, and the script arguments after the task ID as separate strings in `args`.
 For example, `operation: "send", task: "my-task", args: ["Review the test result."]` writes to that task's steering inbox and notifies its worker.
 This invokes the existing Firstmate lifecycle scripts on the runner, including their usual task and worktree checks.
+Concurrent lifecycle commands wait for the current command to finish, or time out without starting.
 Only the `pi` harness is supported.
 Task records, worktrees, and leases stay on the runner; Pi Pocket stores a role binding for its hooks.
 The runner requires public linked-session start, list, stop, and archive, plus `commandEnv` for workers.

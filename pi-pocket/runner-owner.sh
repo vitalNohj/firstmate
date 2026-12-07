@@ -5,9 +5,12 @@
 # Print a status line followed by an owner line (held) or digest (started).
 # Only pass a previous owner line for an observed archive or an explicit handoff.
 #
-# runner-owner.sh pi-pocket-runner-v1 <poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
+# runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
 # Verify the settled claim and delegate one finite operation while holding the claim mutex.
+# verify-owner only checks the existing claim. It does not claim, run startup, or check queue health.
+# worker-run waits up to 15 seconds for the lifecycle slot without holding the
+# claim mutex across waits. A slot timeout leaves the requested operation unstarted.
 #
 # runner-owner.sh pi-pocket-runner-v1 recover <home> <installation-uuid> <home-uuid>
 #     <conversation> <generation-uuid>
@@ -30,6 +33,7 @@ case "$operation" in
   claim) [ "$#" -le 1 ] || exit 2; previous=${1:-} ;;
   recover) [ "$#" -eq 0 ] || exit 2 ;;
   branch-posture-enter) [ "$#" -ge 1 ] && [ "$#" -le 7 ] || exit 2 ;;
+  verify-owner) [ "$#" -eq 0 ] || exit 2 ;;
   poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read|handoff-check|branch-*|worker-*) [ "$#" -le 3 ] || exit 2 ;;
   *) exit 2 ;;
 esac
@@ -80,6 +84,7 @@ valid_marker || refuse invalid-home
 
 lock="$STATE/.lock"
 mutex="$STATE/.lock.acquire"
+slot="$lock/runner-worker-command"
 owner_line="$version"$'\t'"$installation"$'\t'"$home_id"$'\t'"$conversation"$'\t'"$generation"
 
 # The shared mutex uses a symlink to an adjacent private owner directory. Do
@@ -97,14 +102,22 @@ valid_mutex_path() {
     [ ! -e "$path" ]
   fi
 }
-if ! valid_mutex_path "$mutex" || ! valid_mutex_path "$mutex.steal"; then
-  refuse busy
-fi
-case "$operation" in
-  recover|poll) fm_lock_try_acquire "$mutex" || refuse busy ;;
-  # Let a finite poll finish before claiming or comparing a predecessor.
-  *) fm_lock_acquire_wait_bounded "$mutex" 2 || refuse busy ;;
-esac
+safe_mutex() { valid_mutex_path "$mutex" && valid_mutex_path "$mutex.steal"; }
+wait_worker_slot() {
+  local wait_seconds=15 deadline
+  deadline=$((SECONDS + wait_seconds))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if safe_mutex && fm_lock_try_acquire "$mutex"; then
+      [ "$(fm_pocket_runner_lock_record "$STATE")" = "$owner_line" ] || refuse changed
+      if [ ! -e "$slot" ] && [ ! -L "$slot" ]; then return; fi
+      # The current lifecycle script needs this mutex for its bridge calls.
+      fm_lock_release "$mutex"
+    fi
+    sleep 0.1
+  done
+  printf 'Timed out after %ss waiting for runner-worker-command; this operation did not start.\n' "$wait_seconds" >&2
+  exit 1
+}
 stage_dir=
 cleanup() {
   if [ -n "$stage_dir" ]; then
@@ -115,6 +128,12 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+case "$operation" in
+  worker-run) wait_worker_slot ;;
+  recover|poll) safe_mutex && fm_lock_try_acquire "$mutex" || refuse busy ;;
+  # Let a finite poll finish before claiming or comparing a predecessor.
+  *) safe_mutex && fm_lock_acquire_wait_bounded "$mutex" 2 || refuse busy ;;
+esac
 
 retire() {
   local old=$1 old_generation=${1##*$'\t'}
@@ -144,6 +163,7 @@ if [ "$operation" != claim ] && [ "$operation" != recover ]; then
   settled "$generation" && [ -f "$lock/digest" ] && [ ! -L "$lock/digest" ] || refuse incomplete
   export FM_POCKET_RUNNER_COMMAND="$generation" FM_POCKET_RUNNER_HELPER_PID="$$"
   case "$operation" in
+    verify-owner) printf 'verified\n'; exit 0 ;;
     handoff-check)
       [ "$#" -eq 0 ] || exit 2
       workers_settled "$generation"
@@ -152,12 +172,14 @@ if [ "$operation" != claim ] && [ "$operation" != recover ]; then
     worker-*)
       worker="$home/pi-pocket/runner-worker.mjs"
       [ -f "$worker" ] && [ ! -L "$worker" ] || refuse unavailable
-      slot="$lock/runner-worker-command"
       if [ "$operation" = worker-run ]; then
         if [ "$#" -eq 3 ]; then node "$worker" worker-authorize "$conversation" "$@" || exit 1; fi
         identity=$(fm_pid_identity "$$") || refuse unavailable
-        mkdir -m 700 -- "$slot" || refuse busy
-        trap 'rm -f -- "$slot/holder" "$slot/scope"; rmdir -- "$slot"' EXIT
+        if ! mkdir -m 700 -- "$slot"; then
+          printf '%s\n' 'Could not create runner-worker-command; this operation did not start.' >&2
+          exit 1
+        fi
+        trap 'rm -f -- "$slot/holder" "$slot/scope"; rmdir -- "$slot"; cleanup' EXIT
         printf '%s\n%s\n' "$$" "$identity" > "$slot/holder"
         # The command waits for bridge requests to be served by bounded, separately verified calls.
         fm_lock_release "$mutex"

@@ -887,6 +887,22 @@ test_extension_handoff_keeps_queued_wake_warning() {
   pass "fm-guard stale banner: queued-wake warning survives the extension hand-off tolerance"
 }
 
+test_pocket_runner_uses_its_own_monitor() {
+  local dir home out
+  dir=$(make_guard_case pocket-runner)
+  home=$(case_home "$dir")
+  mkdir "$home/state/.lock"
+  printf '%s\t%s\t%s\t%s\t%s\n' pi-pocket-runner-v1 \
+    12345678-1234-4234-8234-123456789abc 22345678-1234-4234-8234-123456789abc \
+    91 32345678-1234-4234-8234-123456789abc > "$home/state/.lock/owner"
+  printf '1700000000\t1\tsignal\ttask\tsignal: crewmate needs a decision\n' > "$home/state/.wake-queue"
+  out=$(run_guard_case "$dir")
+  assert_not_contains "$out" 'WATCHER DOWN' 'a Pocket runner does not use a native watcher'
+  assert_not_contains "$out" 'fm-wake-drain.sh' 'a raw drain would not have the runner receipt'
+  assert_contains "$out" 'use fm_runner drain in the bound Pocket conversation' 'queued wakes still need attention'
+  pass 'fm-guard: a Pocket runner uses its own monitor and drain'
+}
+
 # The tolerance is scoped to the extension model alone. Every persistent-watcher
 # primary (codex, opencode, grok, kimi, tmux, unknown) must keep alarming on the
 # same state, even when Pi extension markers happen to be present on disk.
@@ -1007,6 +1023,7 @@ test_extension_without_ownership_evidence_stays_alarm
 test_extension_ownership_needs_every_signal
 test_extension_stale_beacon_alarms_despite_live_session
 test_extension_handoff_keeps_queued_wake_warning
+test_pocket_runner_uses_its_own_monitor
 test_branch_actor_is_not_told_to_drain_queued_wakes
 test_branch_actor_is_never_told_to_repair_the_watcher
 test_persistent_model_ignores_pi_extension_evidence
