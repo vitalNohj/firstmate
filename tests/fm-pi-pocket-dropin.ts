@@ -2600,11 +2600,13 @@ test("parallel runner worker sends wait without holding the claim mutex and rech
     const release = join(fmHome, "stub", "release-send");
     const log = join(fmHome, "stub", "send-log");
     const waitingLog = join(fmHome, "stub", "waiting-send");
+    const legacyOp = join(fmHome, "stub", "legacy-worker-operation");
     const helper = join(fmHome, "pi-pocket", "runner-owner.sh");
     renameSync(helper, `${helper}.real`);
     writeFileSync(helper, `#!/usr/bin/env bash
-if [ "$2" = worker-run ] && [ -d ${JSON.stringify(slot)} ]; then
-    printf 'attempt\n' >> ${JSON.stringify(waitingLog)}
+if [ "$2" = try-worker-run ]; then
+    [ ! -f ${JSON.stringify(legacyOp)} ] || exit 2
+    if [ -d ${JSON.stringify(slot)} ]; then printf 'attempt\n' >> ${JSON.stringify(waitingLog)}; fi
 fi
 exec bash ${JSON.stringify(`${helper}.real`)} "$@"
 `);
@@ -2646,6 +2648,11 @@ printf '%s finished\\n' "$2" >> ${JSON.stringify(log)}
     const expected = ["first started", "first finished", "second finished"];
     assert.deepEqual(lines(log), expected);
     assert.equal(existsSync(slot), false);
+
+    writeFileSync(legacyOp, "");
+    assert.match(await send("legacy helper"), /out of date.*Update it before running worker commands/);
+    assert.deepEqual(lines(log), expected, "the add-on does not fall back to the old operation");
+    rmSync(legacyOp);
 
     mkdirSync(slot, { mode: 0o700 });
     assert.match(await send("too late"), /Timed out after 15s waiting for runner-worker-command; this operation did not start\./);

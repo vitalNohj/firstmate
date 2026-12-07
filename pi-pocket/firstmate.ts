@@ -407,6 +407,7 @@ type RunnerPhase = ({ phase: "poll" } | { phase: "deliver" }) & {
 };
 type RunnerRuntime = TaskRuntime<RunnerClaim, RunnerPhase, null, object>;
 type RunnerCommandRun = { kind: "ran" } & Awaited<ReturnType<HomeOps["exec"]>>;
+const runnerOperationUnsupported = ({ code, stdout, stderr }: Omit<RunnerCommandRun, "kind">) => code === 2 && stdout === "" && stderr === "";
 type RunnerCommandResult = RunnerCommandRun | { kind: "paused"; detail: string } | { kind: "offline" };
 type RunnerHealth = { state: "healthy" | "offline" | "paused"; lastGood: number; detail?: string };
 type RunnerCommit = { readonly conversationId: ConversationId; commit(change: (tx: Tx) => Promise<undefined>, context: Context): Promise<unknown> };
@@ -618,7 +619,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             }
             // Older helpers can reject the known monitor invocation or return a different ready format.
             // Do not use such a response to present or acknowledge pending work.
-            if ((result.code === 2 && result.stdout === "" && result.stderr === "") ||
+            if (runnerOperationUnsupported(result) ||
                 (result.code === 0 && result.stdout.startsWith("ready "))) return RUNNER_UPDATE_REQUIRED;
             const flag = /^paused (\.[a-z0-9.-]+)\n$/.exec(result.stdout)?.[1];
             const detail = flag === undefined ? "the runner could not complete a bounded observation; work remains pending." : `existing local state (${flag}) prevents automatic handling.`;
@@ -652,9 +653,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         const serving = workers.serveRunner(runtime, live, port, token);
         try {
             while (true) {
-                const result = await command(runtime.conversationId, claim, runtime, "worker-run", [token, request, ...(grant === undefined ? [] : [grant.token])], context, 180_000, admission);
+                // Never use the legacy worker-run operation: an older helper can hold it open and start later.
+                const result = await command(runtime.conversationId, claim, runtime, "try-worker-run", [token, request, ...(grant === undefined ? [] : [grant.token])], context, 180_000, admission);
                 if (result.kind === "paused" && result.detail === RUNNER_WORKER_TIMEOUT) return say(RUNNER_WORKER_TIMEOUT, true);
                 if (result.kind !== "ran") return say("Runner worker operation could not verify the home. Check the local task before retrying.", true);
+                if (runnerOperationUnsupported(result)) return say("Firstmate on this computer is out of date. Update it before running worker commands.", true);
                 // Retry only an explicit unstarted receipt. The next attempt rechecks Pocket authority.
                 if (result.code === 0 && result.stdout === "busy\n" && result.stderr === "") {
                     const left = admission.deadline - Date.now();
@@ -1122,7 +1125,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         const ran = await checked.ops.exec(["bash", helper, RUNNER_OWNER_VERSION, "verify-owner", claim.home, claim.installation,
             claim.homeId, String(id), claim.generation], {}, context);
         if (!sameClaim(await lookup(id), claim) || !ownerEligible(id, claim)) return undefined;
-        if (ran.code === 2 && ran.stdout === "" && ran.stderr === "" && !resumeUpdateNotice.has(Number(id))) {
+        if (runnerOperationUnsupported(ran) && !resumeUpdateNotice.has(Number(id))) {
             host.notice?.("warning", `Firstmate runner monitoring paused: ${RUNNER_UPDATE_REQUIRED.detail}`, id);
             resumeUpdateNotice.add(Number(id));
         }

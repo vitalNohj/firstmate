@@ -9,8 +9,9 @@
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
 # Verify the settled claim and delegate one finite operation while holding the claim mutex.
 # verify-owner only checks the existing claim. It does not claim, run startup, or check queue health.
-# worker-run returns a bare busy receipt if it cannot reserve the lifecycle slot.
+# try-worker-run returns a bare busy receipt if it cannot reserve the slot.
 # Pocket can retry that unstarted operation after rechecking its own authority.
+# The name distinguishes this from older helpers that can wait in worker-run.
 #
 # runner-owner.sh pi-pocket-runner-v1 recover <home> <installation-uuid> <home-uuid>
 #     <conversation> <generation-uuid>
@@ -34,6 +35,7 @@ case "$operation" in
   recover) [ "$#" -eq 0 ] || exit 2 ;;
   branch-posture-enter) [ "$#" -ge 1 ] && [ "$#" -le 7 ] || exit 2 ;;
   verify-owner) [ "$#" -eq 0 ] || exit 2 ;;
+  try-worker-run) [ "$#" -ge 2 ] && [ "$#" -le 3 ] || exit 2; operation=worker-run ;;
   poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read|handoff-check|branch-*|worker-*) [ "$#" -le 3 ] || exit 2 ;;
   *) exit 2 ;;
 esac
@@ -71,7 +73,9 @@ export FM_HOME="$home"
 STATE="$home/state"
 # shellcheck source=bin/fm-session-lock-lib.sh
 . "$home/bin/fm-session-lock-lib.sh"
-declare -F fm_pocket_runner_lock_record fm_pocket_runner_start_settled fm_pocket_runner_start_complete >/dev/null || refuse invalid-home
+for predicate in fm_pocket_runner_lock_record fm_pocket_runner_start_settled fm_pocket_runner_start_complete; do
+  declare -F "$predicate" >/dev/null || refuse invalid-home
+done
 fm_pocket_runner_uuid "$installation" && fm_pocket_runner_uuid "$home_id" && fm_pocket_runner_uuid "$generation" \
   && [[ "$conversation" =~ ^[A-Za-z0-9._:-]{1,128}$ ]] || exit 2
 valid_marker() {
@@ -236,7 +240,8 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   owner=$(fm_pocket_runner_lock_record "$STATE") || refuse foreign
   if [ "$operation" = recover ]; then
     [ "$owner" = "$owner_line" ] || refuse changed
-    fm_pocket_runner_start_settled "$STATE" "$generation" && refuse changed
+    fm_pocket_runner_start_settled "$STATE" "$generation"
+    case "$?" in 0) refuse changed ;; 1) ;; *) refuse invalid-home ;; esac
     retire "$owner"
     printf 'recovered\n'
     exit 0
