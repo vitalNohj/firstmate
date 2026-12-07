@@ -240,8 +240,11 @@ if [ -e "$lock" ] || [ -L "$lock" ]; then
   owner=$(fm_pocket_runner_lock_record "$STATE") || refuse foreign
   if [ "$operation" = recover ]; then
     [ "$owner" = "$owner_line" ] || refuse changed
-    fm_pocket_runner_start_settled "$STATE" "$generation"
-    case "$?" in 0) refuse changed ;; 1) ;; *) refuse invalid-home ;; esac
+    if fm_pocket_runner_start_settled "$STATE" "$generation"; then
+      refuse changed
+    else
+      case "$?" in 1) ;; *) refuse invalid-home ;; esac
+    fi
     retire "$owner"
     printf 'recovered\n'
     exit 0
