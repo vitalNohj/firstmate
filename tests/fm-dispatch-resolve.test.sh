@@ -1406,6 +1406,20 @@ for backend_flag in --backend --backend=; do
   assert_contains "$err" '--backend needs a value' "$backend_flag names the missing value"
   assert_absent "$TASK_RECORD" "$backend_flag clears the previous task record"
 done
+for backend_form in equals separate; do
+  reset_log
+  write_response "$RESPONSE" rule_4 0.9
+  TYPESAFE_API_KEY=$KEY run code out err "$TASK_BRIEF" --project pager
+  assert_equals clear "$(jq -r .status "$TASK_RECORD")" "setup creates a clear task record"
+  if [ "$backend_form" = equals ]; then
+    TYPESAFE_API_KEY=$KEY run code out err --backend= "$TASK_BRIEF"
+  else
+    TYPESAFE_API_KEY=$KEY run code out err --backend '' "$TASK_BRIEF"
+  fi
+  expect_code 2 "$code" "empty backend before brief exits 2"
+  assert_contains "$err" '--backend needs a value' "empty backend names the missing value"
+  assert_absent "$TASK_RECORD" "empty backend before brief clears the previous task record"
+done
 pass "task record: missing backend values clear a previous decision"
 
 # A home with FM_DATA_OVERRIDE keeps briefs outside $FM_HOME/data; fm-spawn.sh

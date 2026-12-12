@@ -220,11 +220,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --project) [ $# -ge 2 ] || die "--project needs a value"; PROJECT=$2; shift 2 ;;
     --backend)
-      if [ $# -lt 2 ] || [ -z "$2" ]; then BACKEND_ERROR='--backend needs a value'; break; fi
-      BACKEND_ARG=$2; shift 2 ;;
+      if [ $# -lt 2 ]; then BACKEND_ERROR='--backend needs a value'; shift; continue; fi
+      BACKEND_ARG=$2
+      [ -n "$BACKEND_ARG" ] || BACKEND_ERROR='--backend needs a value'
+      shift 2 ;;
     --backend=*)
       BACKEND_ARG=${1#--backend=}
-      if [ -z "$BACKEND_ARG" ]; then BACKEND_ERROR='--backend needs a value'; break; fi
+      [ -n "$BACKEND_ARG" ] || BACKEND_ERROR='--backend needs a value'
       shift ;;
     --supports-credential-source)
       [ $# -ge 2 ] || die "--supports-credential-source needs a value"
