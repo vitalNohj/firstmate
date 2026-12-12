@@ -108,6 +108,7 @@ const BRANCH_TOOLS = new Set(["read", "bash", REPORT_TOOL, ...CONTEXT_TOOLS]);
 const BRANCH_INTRO =
     "This is the Firstmate supervision session for this home. The Firstmate drop-in sends it each routine fleet wake the main Firstmate session hands over. Nothing to do until the first wake: reply only with \"ready\". You may use read, bash, fm_branch_report, and the context tools compress, decompress, search_context, acp_status, and acp_cache, which only manage this session's own context.";
 /** State files the drop-in owns, under the home's state directory (operational-home-layout). */
+const HANDOFF_RECEIPT = ".pocket-handoff";
 const BRANCH_RECORD = ".pocket-branch";
 const BRANCH_TURN = ".pocket-branch-turn";
 const BRANCH_PROCESSING = ".pocket-branch-processing";
@@ -375,6 +376,97 @@ function homeNotice(check: HomeCheck): string | undefined {
     return undefined;
 }
 
+type Replacement = { from: number; to: number; by: string };
+type OwnerInput = { person: string; text: string };
+const pocketId = (id: number) => id as unknown as ConversationId;
+const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
+
+/** Pocket events, not a title, a copied prompt, or the proximity of a fork and an archive, authorize a handoff. */
+function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
+    const roots = new Map<number, { person: string; order: number }>();
+    const archives = new Map<number, number>();
+    const replacements = new Map<number, Replacement>();
+    const inputs = new Map<string, OwnerInput>();
+    const inputWaiters = new Map<number, () => void>();
+    const onArchive = new Set<(id: number) => void>();
+    const onReplace = new Set<(event: Replacement) => Promise<void>>();
+    let order = 0;
+    let supportsUndo = false;
+    if (typeof host.on === "function") {
+        const stops = [
+            host.on("session.created", ({ conversationId, createdBy, forkedFrom, linkedFrom }) => {
+                if (createdBy !== undefined && forkedFrom === undefined && linkedFrom === undefined && host.roleOf?.(createdBy) === "owner") {
+                    roots.set(conversationId, { person: createdBy, order: ++order });
+                }
+            }),
+            host.on("session.archived", ({ conversationId, archived }) => {
+                if (archived) {
+                    archives.set(conversationId, ++order);
+                    for (const listener of onArchive) listener(conversationId);
+                } else {
+                    archives.delete(conversationId);
+                }
+            }),
+            host.on("message.sent", ({ conversationId, by, submissionId, text, via }) => {
+                if (via !== undefined || host.roleOf?.(by) !== "owner") return;
+                inputs.set(`${conversationId}:${submissionId}`, { person: by, text });
+                if (inputs.size > 256) inputs.delete(inputs.keys().next().value!);
+                inputWaiters.get(conversationId)?.();
+            }),
+        ];
+        try {
+            // Pocket rejects unknown events. Stay compatible with declarations and servers from before Undo handoff.
+            const subscribe = host.on as unknown as (name: "session.replaced", listener: (event: Replacement) => unknown) => () => void;
+            stops.push(subscribe("session.replaced", ({ from, to, by }) => {
+                if (validPocketId(from) && validPocketId(to) && from !== to && host.roleOf?.(by) === "owner") {
+                    const event = { from, to, by };
+                    replacements.set(from, event);
+                    return Promise.all([...onReplace].map((listener) => listener(event)));
+                }
+            }));
+            supportsUndo = true;
+        } catch {
+            // Older Pocket: the existing lock and runner handoff rules still apply.
+        }
+        for (const stop of stops) web?.onDispose?.(stop);
+    }
+
+    const ownerInput = async (api: Pick<HookApi, "conversationId" | "snapshot">, context: Context): Promise<OwnerInput | undefined> => {
+        const id = Number(api.conversationId);
+        const requester = host.requesterOf?.(api.conversationId);
+        if (requester === undefined || host.roleOf?.(requester) !== "owner") return undefined;
+        const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
+        if (run === undefined || run.inputs.length === 0) return undefined;
+        const find = () => {
+            const input = inputs.get(`${id}:${run.inputs.at(-1)}`);
+            return input?.person === requester ? input : undefined;
+        };
+        if (find() !== undefined) return find();
+        // Pocket emits message.sent after it commits the submission. Let it catch up, but never infer authorship.
+        await new Promise<void>((resolve) => {
+            inputWaiters.set(id, () => { if (find() !== undefined) resolve(); });
+            setTimeout(resolve, 500).unref();
+        });
+        inputWaiters.delete(id);
+        return find();
+    };
+    const replacement = (from: number, to: number) => {
+        const event = replacements.get(from);
+        const requester = host.requesterOf?.(pocketId(to));
+        return event?.to === to && !archives.has(to) && host.roleOf?.(event.by) === "owner" &&
+            (requester === undefined || requester === event.by) ? event : undefined;
+    };
+    const archiveClaim = (from: number, to: number, person: string) => {
+        const archived = archives.get(from);
+        const root = roots.get(to);
+        return archived !== undefined && !replacements.has(from) && !archives.has(to) && root?.person === person &&
+            root.order > archived && host.roleOf?.(person) === "owner" && host.requesterOf?.(pocketId(to)) === person;
+    };
+    return { supportsUndo, roots, archives, replacements, onArchive, onReplace, ownerInput, replacement, archiveClaim };
+}
+
+type SessionHandoffs = ReturnType<typeof observeHandoffs>;
+
 type RunnerBinding = {
     person: string;
     home: string;
@@ -397,7 +489,6 @@ type RunnerBranch = {
     turn?: { token: string; rows: string[]; tasks: string[]; unscoped: boolean; start: number; reported: boolean };
 };
 type RunnerIndex = { installation: string; sessions: Record<string, RunnerBinding> };
-type RunnerInput = { person: string; text: string };
 type RunnerClaim = Pick<RunnerBinding, "person" | "home" | "homeId" | "generation"> & { installation: string };
 type RunnerPreview = { notice: string; digest?: string; claim?: RunnerClaim };
 type RunnerDelivery = { token: string; attempt: number; requestId: string; retryAt: number };
@@ -443,22 +534,20 @@ function runnerOwner(installation: string, conversation: string, binding: Runner
 }
 
 /** A direct owner input can claim or hand off a home. Later turns can only resume the exact settled claim. */
-function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, web?: PocketSurface) {
+function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, handoffs: SessionHandoffs, web?: PocketSurface) {
     const path = typeof host.dataDir === "string" ? join(host.dataDir, "firstmate-runner-owners.json") : undefined;
     if (path === undefined || host.on === undefined) return undefined;
     const observer = randomUUID();
-    const roots = new Map<number, string>();
-    const inputs = new Map<string, RunnerInput>();
     const archive = new Map<number, boolean>();
     const attended = new Map<number, RunnerClaim>();
     const retiring = new Set<number>();
     const boundIds = new Set<number>();
     const health = new Map<number, RunnerHealth>();
     const resumeUpdateNotice = new Set<number>();
-    const inputWaiters = new Map<number, () => void>();
     const branches = new Map<number, number>();
     const requestFor = requests(host);
     const branchNotices = new Map<number, string>();
+    const adopt = adoptArchived(host);
 
     const load = async (): Promise<RunnerIndex> => {
         const file = await lstat(path).catch((error: NodeJS.ErrnoException) => {
@@ -471,53 +560,17 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             typeof index.sessions !== "object" || Array.isArray(index.sessions)) throw new Error("invalid runner owner index");
         return index;
     };
-    const stops = [
-        host.on("session.created", ({ conversationId, createdBy, forkedFrom, linkedFrom }) => {
-            if (createdBy !== undefined && forkedFrom === undefined && linkedFrom === undefined && host.roleOf?.(createdBy) === "owner") {
-                roots.set(conversationId, createdBy);
-            }
-        }),
-        host.on("session.archived", ({ conversationId, archived }) => {
-            archive.set(conversationId, archived);
-            if (archived) attended.delete(conversationId);
-            return changeRecord(path, async () => {
-                const index = await load();
-                const binding = index.sessions[conversationId];
-                if (binding === undefined) return;
-                binding.archived = { value: archived, observer };
-                await writeJson(path, index);
-            });
-        }),
-        host.on("message.sent", ({ conversationId, by, submissionId, text, via }) => {
-            if (via !== undefined || host.roleOf?.(by) !== "owner") return;
-            inputs.set(`${conversationId}:${submissionId}`, { person: by, text });
-            if (inputs.size > 256) inputs.delete(inputs.keys().next().value!);
-            inputWaiters.get(conversationId)?.();
-        }),
-    ];
-    for (const stop of stops) web?.onDispose?.(stop);
-
-    const ownerInput = async (api: Pick<HookApi, "conversationId" | "snapshot">, context: Context): Promise<RunnerInput | undefined> => {
-        const id = Number(api.conversationId);
-        const requester = host.requesterOf?.(api.conversationId);
-        if (requester === undefined || host.roleOf?.(requester) !== "owner") return undefined;
-        const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
-        if (run === undefined || run.inputs.length === 0) return undefined;
-        const find = () => {
-            const input = inputs.get(`${id}:${run.inputs.at(-1)}`);
-            return input?.person === requester ? input : undefined;
-        };
-        if (find() !== undefined) return find();
-        // Pocket emits message.sent after it commits the submission. Let that
-        // event catch up with this hook, but never infer authorship if absent.
-        await new Promise<void>((resolve) => {
-            const wake = () => { if (find() !== undefined) resolve(); };
-            inputWaiters.set(id, wake);
-            setTimeout(resolve, 500).unref();
+    web?.onDispose?.(host.on("session.archived", ({ conversationId, archived }) => {
+        archive.set(conversationId, archived);
+        if (archived) attended.delete(conversationId);
+        return changeRecord(path, async () => {
+            const index = await load();
+            const binding = index.sessions[conversationId];
+            if (binding === undefined) return;
+            binding.archived = { value: archived, observer };
+            await writeJson(path, index);
         });
-        inputWaiters.delete(id);
-        return find();
-    };
+    }));
 
     const lookup = async (id: ConversationId): Promise<RunnerClaim | undefined> => {
         const index = await load();
@@ -690,7 +743,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         });
     };
     const enterPosture = async (api: ToolExecutionApi & EnvSource, claim: RunnerClaim, args: string[], context: Context) => {
-        const input = await ownerInput(api, context);
+        const input = await handoffs.ownerInput(api, context);
         if (input === undefined || automaticInput(input.text)) return say("Posture unchanged: use an owner message in this conversation.", true);
         const key = "x.firstmate.runner-posture-enter";
         const entered = await api.memo<RunnerCommandRun>(key, context) ?? await (async () => {
@@ -715,7 +768,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (result.kind !== "ran" || !resultOk(result)) return undefined;
         const mode = result.stdout.trim();
         if (mode === "attended" || mode === "foreign") return undefined;
-        const input = await ownerInput(api, context);
+        const input = await handoffs.ownerInput(api, context);
         const body = input === undefined || automaticInput(input.text) ? undefined : inputBody(input.text);
         if (body !== undefined && (mode === "catchup" || (mode === "away" && !/^\/afk(?:\s|$)/.test(body)) || (mode === "quiet" && /^\/quiet\s+off\s*$/.test(body)))) {
             const returned = await returnPosture(api, claim, "begin", context);
@@ -1011,12 +1064,65 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         return undefined;
     };
 
+    const rebind = async (from: number, id: number, checked: Extract<HomeCheck, { kind: "preview" }>, helper: string,
+        person: string, authorized: () => boolean, undo: boolean, context: Context): Promise<RunnerPreview | undefined> => {
+        const { home, homeId, ops } = checked;
+        return changeRecord(`${path}:handoff:${from}`, async () => {
+            const { installation, sessions } = await load();
+            const old = sessions[from];
+            if (old?.person !== person || old.home !== home || old.homeId !== homeId || !HOME_ID.test(old.generation) || !authorized()) return undefined;
+            const other = sessions[id];
+            if (other !== undefined && (other.person !== person || other.home !== home || other.homeId !== homeId || other.branch !== undefined)) return undefined;
+            const previous = runnerOwner(installation, String(from), old);
+            const call = (op: string) => ops.exec(["bash", helper, RUNNER_OWNER_VERSION, op, home, installation, homeId,
+                String(id), old.generation, previous], {}, context);
+            const refused = (why: string): RunnerPreview => ({ notice: `Firstmate runner handoff did not complete: ${why}` });
+            const check = await call("rebind-check");
+            if (runnerOperationUnsupported(check)) return refused(RUNNER_UPDATE_REQUIRED.detail);
+            const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
+            if (!Array.isArray(children) || !children.every(validPocketId)) return refused(check.stdout.trim() || "runner lock or worker records did not verify.");
+            if (!authorized()) return undefined;
+            if (!undo) {
+                if (adopt === undefined) return undefined;
+                if (old.branch?.closed !== true && old.branch?.session !== undefined) children.push(old.branch.session);
+                if (children.length > 0) await adopt(from, id, children);
+            }
+            const ran = await call("rebind");
+            if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
+            await workers.moveRunnerProjection(from, id, home, old.generation);
+            await changeRecord(path, async () => {
+                const index = await load();
+                const current = index.sessions[from];
+                if (current === undefined || runnerOwner(index.installation, String(from), current) !== previous) throw new Error("runner predecessor changed");
+                const { archived: _archive, retiring: _retiring, ...binding } = current;
+                index.sessions[id] = binding;
+                delete index.sessions[from];
+                await writeJson(path, index);
+            });
+            attended.delete(from);
+            const claim = { installation, home, homeId, generation: old.generation, person };
+            attended.set(id, claim);
+            boundIds.add(id);
+            handoffs.roots.delete(id);
+            return { claim, notice: `This conversation now supervises the Firstmate runner home at ${JSON.stringify(home)} and its existing workers.` };
+        });
+    };
+
     const admit = async (checked: Extract<HomeCheck, { kind: "preview" }>, api: HookApi, context: Context): Promise<RunnerPreview | undefined> => {
         const { home, homeId, ops } = checked;
         const id = Number(api.conversationId);
         const reply = (text: string): RunnerPreview => ({ notice: `Firstmate home at ${JSON.stringify(home)}. ${text} ${RUNNER_NO_SUPERVISION}` });
         try {
-            const input = await ownerInput(api, context);
+            if (archive.get(id) === true) return undefined;
+            for (const event of handoffs.replacements.values()) {
+                if (event.to !== id || handoffs.replacement(event.from, id) === undefined) continue;
+                const helper = await runnerHelper(checked, context);
+                if (helper === undefined) return undefined;
+                const moved = await rebind(event.from, id, checked, helper, event.by,
+                    () => handoffs.replacement(event.from, id) !== undefined, true, context);
+                if (moved !== undefined) return moved;
+            }
+            const input = await handoffs.ownerInput(api, context);
             if (input === undefined || archive.get(id) === true) return undefined;
             const takeover = /^take over ([0-9a-f-]{36})$/i.exec(input.text.trim())?.[1]?.toLowerCase();
             if (takeover === undefined && attended.has(id)) return undefined;
@@ -1026,11 +1132,10 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const { installation, sessions } = await load();
                 let binding = sessions[id];
                 if (binding === undefined) {
-                    if (roots.get(id) !== input.person || archive.get(id) === true) return undefined;
+                    if (handoffs.roots.get(id)?.person !== input.person || archive.get(id) === true) return undefined;
                     binding = { person: input.person, home, homeId, generation: randomUUID() };
                     sessions[id] = binding;
                     await writeJson(path, { installation, sessions });
-                    roots.delete(id);
                     boundIds.add(id);
                 }
                 return binding.person === input.person && binding.home === home && binding.homeId === homeId &&
@@ -1072,6 +1177,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     const authorized = () => archive.get(id) !== true && host.roleOf?.(input.person) === "owner" &&
                         host.requesterOf?.(api.conversationId) === input.person && (takeover === undefined ? archived && archive.get(Number(ownerId)) === true : takeover === generation);
                     if (!authorized()) return reply(`This runner home belongs to conversation ${ownerId}. Archive it or send exactly: take over ${generation}`);
+                    if (takeover === undefined && adopt !== undefined) {
+                        const canMove = () => authorized() && handoffs.archiveClaim(Number(ownerId), id, input.person);
+                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, false, context) ??
+                            reply("Open a new top-level conversation and send a message there to claim the archived lock.");
+                    }
                     const switched = await changeRecord(`${path}:handoff:${ownerId}`, async () => {
                         let started = false;
                         try {
@@ -1103,6 +1213,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 if (archive.get(id) === true || host.roleOf?.(input.person) !== "owner") return undefined;
                 const claim = { installation, home, homeId, generation: binding.generation, person: binding.person };
                 attended.set(id, claim);
+                handoffs.roots.delete(id);
                 const showDigest = takeover !== undefined || !health.has(id);
                 const backup = /^Saved dead legacy lock: (\.lock\.legacy-dead-[0-9]{8}T[0-9]{6}Z\.[a-f0-9-]{36})\n/.exec(digest)?.[1];
                 return { notice: `Firstmate home at ${JSON.stringify(home)}. This conversation owns the runner lock. Startup preview complete.${backup === undefined ? "" : ` Saved dead legacy lock as ${backup}.`}`,
@@ -1192,6 +1303,17 @@ async function ownership(home: string, conversationId: ConversationId): Promise<
     const session = await firstLine(join(state, ".lock-session"));
 
     return String(pid) === SERVER_PID && session === `${SESSION_PREFIX}${String(conversationId)}` ? "owned" : "other";
+}
+
+async function localPocketOwner(home: string): Promise<number | undefined> {
+    const state = stateOf(home);
+    const pidPath = join(state, ".lock");
+    const sessionPath = join(state, ".lock-session");
+    const regular = (path: string) => lstat(path).then((info) => info.isFile(), () => false);
+    if (!(await regular(pidPath)) || !(await regular(sessionPath)) || await firstLine(pidPath) !== SERVER_PID) return undefined;
+    const key = await firstLine(sessionPath);
+    const id = Number(key.slice(SESSION_PREFIX.length));
+    return validPocketId(id) && key === `${SESSION_PREFIX}${id}` ? id : undefined;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1326,11 +1448,13 @@ async function readJson<T>(path: string): Promise<T | undefined> {
 }
 
 /** Replace `path` whole, owner-only: a write that fails or is interrupted leaves the old record. */
-async function writeJson(path: string, value: unknown): Promise<void> {
+async function writeRecord(path: string, text: string): Promise<void> {
     const staged = `${path}.tmp-${SERVER_PID}-${randomUUID()}`;
-    await writeFile(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    await writeFile(staged, text, { mode: 0o600 });
     await rename(staged, path);
 }
+
+const writeJson = (path: string, value: unknown) => writeRecord(path, `${JSON.stringify(value)}\n`);
 
 /** Serialize read-modify-write operations on one record, including across a drop-in reload. */
 const recordChanges = ((globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.pi-pocket.record-changes")] ??= new Map<string, Promise<void>>()) as Map<string, Promise<void>>;
@@ -1902,7 +2026,7 @@ type Supervision = ReturnType<typeof createSupervision>;
  * session-start digest, or a processing request for the branch's captain outcomes.
  */
 type Pending = { kind: "wake" | "digest" | "outcomes"; text: string; requestId: string; main?: boolean };
-type WatchInput = { home: string; boot: string };
+type WatchInput = { home: string; boot: string; pending?: Pending[] };
 type WatchState = {
     phase: "arm";
     /** The server process this checkpoint ran under; another one means a restart re-drove the task. */
@@ -2047,7 +2171,8 @@ function hash(text: string): string {
     return value.toString(16).padStart(8, "0");
 }
 
-function createWatchTask(host: Partial<Host>, supervision: Supervision, presented: boolean) {
+function createWatchTask(host: Partial<Host>, supervision: Supervision, presented: boolean, handoffs: SessionHandoffs,
+    handOver: (runtime: WatchRuntime, home: string, context: Context) => Promise<void>) {
     const heldBack = (id: ConversationId) =>
         typeof host.heldBack === "function" ? host.heldBack(id) : undefined;
     const whenLimitsChange = (listener: () => void) =>
@@ -2106,7 +2231,7 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
     return defineTask<WatchInput, WatchState, null>({
         name: WATCH_KIND,
         version: 1,
-        initial: (input) => ({ phase: "arm", boot: input.boot, seq: 0, failures: 0 }),
+        initial: (input) => ({ phase: "arm", boot: input.boot, seq: 0, failures: 0, pending: input.pending }),
         phases: {
             arm: async (task, runtime, context) => {
                 const { home } = task.input;
@@ -2144,6 +2269,15 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                 }
 
                 const owner = await ownership(home, id);
+                const archived = () => handoffs.supportsUndo && handoffs.archives.has(Number(id));
+                if (archived()) {
+                    if (owner === "owned") await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                    else {
+                        await handOver(runtime, home, context);
+                        await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+                    }
+                    return;
+                }
                 if (owner === "other") {
                     await fail(task, runtime, context, "watcher: FAILED - Pi Pocket drop-in cannot keep the watcher because another firstmate session holds this home's lock; this conversation is read-only");
                     return;
@@ -2157,13 +2291,31 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                 // Neither may stop the watcher: without a branch every wake simply goes to main.
                 await supervision.ensure(runtime, context, home).catch(() => undefined);
                 await supervision.reconcile(home, checkpoint.pending ?? []).catch(() => undefined);
+                if (archived()) {
+                    await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                    return;
+                }
 
                 const arm = startArm(home, id, checkpoint.predecessor);
+                const halt = new AbortController();
                 const stop = () => void arm.retire();
+                let parked = false;
+                const onArchive = (session: number) => {
+                    if (!handoffs.supportsUndo || session !== Number(id)) return;
+                    parked = true;
+                    halt.abort();
+                    stop();
+                };
+                handoffs.onArchive.add(onArchive);
                 signal.addEventListener("abort", stop, { once: true });
                 try {
                     const ready = await arm.ready;
                     signal.throwIfAborted();
+                    if (parked) {
+                        await arm.closed;
+                        await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                        return;
+                    }
                     if (!ready) {
                         const retired = await arm.retire();
                         const output = retired ? `\n${classify(await arm.closed).message}` : "";
@@ -2196,7 +2348,6 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     // the next cycle, with its successor running, takes the queue up again under the same request ids.
                     // A wake goes to the supervision session first: one it handled is done, with main's processing
                     // request for any captain outcome in its place; one it cannot take goes to main the same way.
-                    const halt = new AbortController();
                     type Done = { delivered: string; then?: Pending };
                     let delivering: Promise<Done | { stopped: true }> | undefined;
                     const handle = async (first: Pending): Promise<Done> => {
@@ -2266,6 +2417,10 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
 
                     const closed = classify(ran);
                     signal.throwIfAborted();
+                    if (parked && !closed.actionable) {
+                        await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, next, context);
+                        return;
+                    }
                     if (closed.actionable) {
                         const seq = next.seq + 1;
                         const wake: Pending = { kind: "wake", text: closed.message, requestId: requestFor(id, `fm-wake-${String(runtime.taskId)}-${seq}`) };
@@ -2275,6 +2430,7 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     }
                     await retry({ ...task, state: { ...task.state, checkpoint: next } }, runtime, context, deliveryFailure ?? closed.message, arm.pid, false);
                 } finally {
+                    handoffs.onArchive.delete(onArchive);
                     signal.removeEventListener("abort", stop);
                 }
             },
@@ -2319,12 +2475,15 @@ async function ensureWatch(
     watch: WatchTask,
     home: string,
     context: Context,
+    from?: number,
 ): Promise<boolean> {
     let started = false;
     await api.commit(async (tx) => {
         const page = await tx.scanTasks({ conversationId: api.conversationId, kind: WATCH_KIND, order: "descending" }, 50);
         if (page.items.some((task) => task.state.status !== "terminal" && !task.abortRequested)) return undefined;
-        await tx.createTask(watch, { home, boot: BOOT }, {
+        const previous = from === undefined ? undefined : (await tx.scanTasks({ conversationId: pocketId(from), kind: WATCH_KIND, order: "descending" }, 1)).items[0];
+        const pending = (previous?.state.checkpoint as WatchState | undefined)?.pending?.filter((item) => item.kind === "wake");
+        await tx.createTask(watch, { home, boot: BOOT, pending }, {
             ownership: { kind: "conversation" },
             background: true,
             abandonOnRestart: false,
@@ -2569,7 +2728,7 @@ function transcriptText(messages: readonly { role: string; content: unknown }[],
  * The Pocket worker registry and the bridge that serves Firstmate's backend adapter (bin/backends/pi-pocket.sh): one
  * per server process, shared by every home this server's main sessions supervise.
  */
-function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
+function createWorkers(host: Partial<Host>, web: PocketSurface | undefined, handoffs: SessionHandoffs) {
     const disposed = new AbortController();
     web?.onDispose?.(() => disposed.abort());
     const requestFor = requests(host);
@@ -2597,6 +2756,45 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
         await privateDir(join(bridgeDir(record.home), "workers"));
         await writeJson(recordPath(record.home, record.task), record);
         bySession.set(record.session, record);
+    }
+
+    async function localRecords(home: string, main: number): Promise<WorkerRecord[]> {
+        const dir = join(bridgeDir(home), "workers");
+        const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return [] as string[];
+        });
+        const records: WorkerRecord[] = [];
+        for (const name of names) {
+            if (!name.endsWith(".json") || !validTask(name.slice(0, -5))) continue;
+            const record = await readJson<WorkerRecord>(join(dir, name));
+            if (record?.home === home && record.main === main && record.task === name.slice(0, -5) &&
+                record.runnerGeneration === undefined && validPocketId(record.session)) records.push(record);
+        }
+        return records;
+    }
+
+    async function moveLocal(records: WorkerRecord[], main: number): Promise<void> {
+        for (const record of records) await lane(record.session, async () => {
+            const current = await byTask(record.home, record.task);
+            if (current?.session === record.session && current.main === record.main) await save({ ...current, main });
+        });
+    }
+
+    async function moveRunnerProjection(from: number, to: number, home: string, generation: string) {
+        if (runnerIndexPath === undefined) return;
+        await ready;
+        await changeRecord(runnerIndexPath, async () => {
+            const index = await readJson<Record<string, WorkerRecord>>(runnerIndexPath) ?? {};
+            const moved = Object.values(index).filter((record) => record.main === from && record.home === home && record.runnerGeneration === generation);
+            if (moved.length === 0) return;
+            for (const record of moved) index[record.session] = { ...record, main: to };
+            await writeJson(runnerIndexPath, index);
+            for (const record of moved) {
+                const current = bySession.get(record.session);
+                bySession.set(record.session, { ...(current ?? record), main: to });
+            }
+        });
     }
 
     /** Keep the hook projection available before the runner reconnects. Fleet records stay on the runner. */
@@ -3151,13 +3349,15 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
                         if (owner === "other") break;
                         if (owner === "owned") {
                             const dir = bridgeDir(home);
-                            if (await privateDir(dir)) {
+                            if (await privateDir(dir)) await changeRecord(join(stateOf(home), HANDOFF_RECEIPT), async () => {
+                                if ((handoffs.supportsUndo && handoffs.archives.has(Number(runtime.conversationId))) ||
+                                    await ownership(home, runtime.conversationId) !== "owned") return;
                                 await serve(home, runtime, context);
                                 if (Date.now() - reconciled >= BRIDGE_RECONCILE_MS) {
                                     reconciled = Date.now();
                                     await reconcile(home, runtime, context).catch(() => undefined);
                                 }
-                            }
+                            });
                         }
                         await pause(BRIDGE_POLL_MS, signal);
                     }
@@ -3176,7 +3376,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
         abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
     });
 
-    return { bridge, worker, runEvent, load, serveRunner, reconcileRunner };
+    return { bridge, worker, runEvent, load, localRecords, moveLocal, moveRunnerProjection, serveRunner, reconcileRunner };
 }
 
 type Workers = ReturnType<typeof createWorkers>;
@@ -3262,6 +3462,81 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
     return branch ? (record.main as unknown as ConversationId) : undefined;
 }
 
+/** The core must move the linked family before Firstmate publishes a different lock holder. */
+function adoptArchived(host: Partial<Host>) {
+    const linked = host.linkedSessions as (LinkedSessions & {
+        adopt?: (source: ConversationId, request: { from: number; children: number[] }, key: string) => Promise<unknown>;
+    }) | undefined;
+    return typeof linked?.adopt === "function" ? (from: number, to: number, children: number[]) =>
+        linked.adopt!(pocketId(to), { from, children }, `firstmate-adopt-${from}-${to}`) : undefined;
+}
+
+/** Local archive and Undo share one compare-and-transfer path and leave the PID (and its leases) alone. */
+function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: Workers, web?: PocketSurface) {
+    const homes = new Map<number, string>();
+    const moved = new Map<number, number>();
+    const adopt = adoptArchived(host);
+    const lockKey = (home: string) => join(stateOf(home), HANDOFF_RECEIPT);
+
+    const transfer = (home: string, to: number, input?: OwnerInput) => changeRecord(lockKey(home), async () => {
+        const from = await localPocketOwner(home);
+        if (from === undefined || from === to) return;
+        const undo = handoffs.replacement(from, to);
+        if (undo === undefined && (adopt === undefined || input === undefined || !handoffs.archiveClaim(from, to, input.person))) return;
+        const record = await branchRecord(home);
+        if (record?.main === from && record.starting === true) return;
+        const candidates = await workers.localRecords(home, from);
+        if (undo === undefined) {
+            if (adopt === undefined || input === undefined || !handoffs.archiveClaim(from, to, input.person)) return;
+            const children = candidates.filter((worker) => worker.retired !== true && worker.archived !== true).map(({ session }) => session);
+            if (record?.main === from && validPocketId(record.branch)) children.push(record.branch);
+            if (children.length > 0) await adopt(from, to, children);
+        } else if (handoffs.replacement(from, to) === undefined) return;
+
+        await workers.moveLocal(candidates, to);
+        if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to });
+        const receipt = lockKey(home);
+        await writeRecord(receipt, `${SERVER_PID}\t${from}\t${to}\n`);
+        try {
+            const result = await script(home, "fm-lock.sh", ["pocket-handoff", String(from)], markerEnv(home, pocketId(to)));
+            if (result.code !== 0 || await localPocketOwner(home) !== to) throw new Error("the session lock did not verify after the transfer");
+        } finally {
+            await rm(receipt, { force: true });
+        }
+        moved.set(to, from);
+        homes.set(to, home);
+        host.notice?.("info", "This conversation now supervises the Firstmate home and its existing workers.", pocketId(to));
+    });
+
+    const report = (error: unknown, to: number) => host.notice?.("warning", `Firstmate handoff did not complete: ${(error as Error).message}`, pocketId(to));
+    const replaced = async ({ from, to }: Replacement) => {
+        // Undo keeps the original placement. Do not infer a server home from a runner's cwd string.
+        const home = homes.get(from);
+        if (home !== undefined && host.cwdOf?.(pocketId(to)) === home) await transfer(home, to).catch((error) => report(error, to));
+    };
+    handoffs.onReplace.add(replaced);
+    web?.onDispose?.(() => { handoffs.onReplace.delete(replaced); });
+    return {
+        async beforeRequest(home: string, api: HookApi, context: Context) {
+            const to = Number(api.conversationId);
+            if (!handoffs.supportsUndo && adopt === undefined) return undefined;
+            const from = await localPocketOwner(home);
+            if (from === to) homes.set(to, home);
+            else if (from !== undefined) {
+                const input = adopt !== undefined && handoffs.roots.has(to) && handoffs.archives.has(from) ? await handoffs.ownerInput(api, context) : undefined;
+                await transfer(home, to, input).catch((error) => report(error, to));
+            }
+            return moved.get(to);
+        },
+        remember(home: string, id: ConversationId) { if (handoffs.supportsUndo) homes.set(Number(id), home); },
+        successor(from: ConversationId) {
+            const to = [...moved].find(([, prior]) => prior === Number(from))?.[0];
+            return to === undefined || handoffs.archives.has(to) ? undefined : pocketId(to);
+        },
+        rearmed(id: ConversationId) { moved.delete(Number(id)); },
+    };
+}
+
 /** The slice of Pi Pocket's `web` this drop-in uses. Older apps omit `presentEntry`. */
 type PocketSurface = Partial<Pick<Web, "presentEntry" | "client" | "command" | "route" | "send" | "onDispose">>;
 
@@ -3344,10 +3619,23 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
     const presented = registerPresentations(web);
     registerCalm(host, web);
     registerClient(web);
+    const handoffs = observeHandoffs(host, web);
     const supervision = createSupervision(host);
-    const workers = createWorkers(host, web);
-    const runner = registerRunnerPreview(host, presented, supervision, workers, web);
-    const watch = createWatchTask(host, supervision, presented);
+    const workers = createWorkers(host, web, handoffs);
+    const runner = registerRunnerPreview(host, presented, supervision, workers, handoffs, web);
+    const local = localHandoffs(host, handoffs, workers, web);
+    const startSuccessor = async (api: RunnerCommit, from: number, home: string, context: Context): Promise<void> => {
+        if ((await ownership(home, api.conversationId)) !== "owned" || handoffs.archives.has(Number(api.conversationId))) return;
+        await ensureWatch(api, watch, home, context, from);
+        await ensureBridge(api, workers, home, context);
+        local.rearmed(api.conversationId);
+    };
+    const watch = createWatchTask(host, supervision, presented, handoffs, async (runtime, home, context) => {
+        // The old watcher can re-arm the Undo fork even while its returned message is still a draft.
+        const successor = local.successor(runtime.conversationId);
+        if (successor !== undefined) await startSuccessor({ conversationId: successor, commit: runtime.commit.bind(runtime) },
+            Number(runtime.conversationId), home, context);
+    });
     registerWorkerEvents(host, web, workers);
     const lastHomeNotice = new Map<ConversationId, string>();
     const runnerBranchTools = new Set(["read", RUNNER_TOOL, REPORT_TOOL, ...CONTEXT_TOOLS]);
@@ -3669,6 +3957,7 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
             return undefined;
         }, context);
         if ((await ownership(home, api.conversationId)) === "owned") {
+            local.remember(home, api.conversationId);
             await ensureWatch(runtime as never, watch, home, context);
             await ensureBridge(runtime as never, workers, home, context);
         }
@@ -3847,10 +4136,11 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     if (main !== undefined) return branchBash(main).execute(args, api, context);
                     const before = await ownership(home, api.conversationId);
                     const result = await marked.execute(args, api, context);
-                    if (before !== "owned" && (await ownership(home, api.conversationId)) === "owned") {
-                        await ensureWatch(api, watch, home, context);
+                    if ((await ownership(home, api.conversationId)) === "owned") {
+                        local.remember(home, api.conversationId);
+                        if (before !== "owned") await ensureWatch(api, watch, home, context);
+                        await ensureBridge(api, workers, home, context);
                     }
-                    if ((await ownership(home, api.conversationId)) === "owned") await ensureBridge(api, workers, home, context);
 
                     return result;
                 },
@@ -4009,6 +4299,11 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     const hiddenRunnerTool = incoming.some((message, i) => message !== messages[i]);
                     if (checked.kind !== "local") return hiddenRunnerTool ? { messages } : undefined;
                     const { home } = checked;
+                    const predecessor = await local.beforeRequest(home, api, context);
+                    const handoffRuntime = api as HookApi & Partial<Pick<WatchRuntime, "commit">>;
+                    if (predecessor !== undefined && typeof handoffRuntime.commit === "function") {
+                        await startSuccessor(handoffRuntime as WatchRuntime, predecessor, home, context);
+                    }
                     const summary = messages.findLastIndex((message) => userText(message as never).startsWith(COMPACTED));
                     if (summary < 0) {
                         const started = await firstStart(home, messages, api, context);

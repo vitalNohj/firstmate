@@ -432,10 +432,39 @@ const route = (request: unknown) => {
     return fauxAssistantMessage([fauxText("noted")]);
 };
 
-async function open(dataDir: string, enable: boolean): Promise<App> {
-    mkdirSync(join(dataDir, "extensions"), { recursive: true });
-    copyFileSync(dropIn, join(dataDir, "extensions", "firstmate.ts"));
-    copyFileSync(join(dirname(dropIn), "firstmate.js"), join(dataDir, "extensions", "firstmate.js"));
+type FixtureReplacement = { from: number; to: number; by: string };
+type HandoffFixture = {
+    replace: Set<(event: FixtureReplacement) => unknown>;
+    adopt(from: number, to: number, children: number[]): Promise<void>;
+};
+const fakeHandoffs = new Map<string, HandoffFixture>();
+(globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.tests.handoffs")] = fakeHandoffs;
+
+async function open(dataDir: string, enable: boolean, fakeHandoff = false): Promise<App> {
+    const extensions = join(dataDir, "extensions");
+    mkdirSync(extensions, { recursive: true });
+    if (fakeHandoff) {
+        // Supply the new host surface while still running real generation, tasks and bridge operations.
+        mkdirSync(join(extensions, "fixture"));
+        copyFileSync(dropIn, join(extensions, "fixture", "firstmate.ts"));
+        writeFileSync(join(extensions, "firstmate.ts"), `/** @pocketExtraPaths */
+import create, { pocketApi, remoteSessions } from "./fixture/firstmate.ts";
+export { pocketApi, remoteSessions };
+export default function (host, web) {
+    if (typeof host.linkedSessions?.adopt === "function") return create(host, web);
+    const fixture = globalThis[Symbol.for("firstmate.tests.handoffs")].get(host.dataDir);
+    return create({ ...host,
+        on(name, listener) {
+            if (name !== "session.replaced") return host.on(name, listener);
+            fixture.replace.add(listener);
+            return () => fixture.replace.delete(listener);
+        },
+        linkedSessions: { ...host.linkedSessions, adopt(to, { from, children }) { return fixture.adopt(from, Number(to), children); } },
+    }, web);
+}
+`);
+    } else copyFileSync(dropIn, join(extensions, "firstmate.ts"));
+    copyFileSync(join(dirname(dropIn), "firstmate.js"), join(extensions, "firstmate.js"));
     const app = await openApp(scriptedModel(route), dataDir);
     // Newer Pocket defers subagent until tool search; offer it so the scripted calls still exercise our guard.
     if (typeof helpers.offerSubagents === "function") helpers.offerSubagents(app);
@@ -2818,8 +2847,8 @@ const NUDGE = "Firstmate: the Pi Pocket server restarted while you were working"
 const FENCE = "a request, not an order";
 
 /** A started main session that holds the lock, serves the worker bridge, and may start workers on faux/faux-1. */
-async function workerMain() {
-    const ctx = await started();
+async function workerMain(ctx?: Awaited<ReturnType<typeof started>>) {
+    ctx ??= await started();
     await ctx.app.setSubagentModels(owner(ctx.app), ["faux/faux-1"]);
     await say(ctx.app, ctx.id, "start firstmate");
     await bridgeUp(ctx.fmHome, ctx.id);
@@ -2831,6 +2860,182 @@ async function workerMain() {
 async function idle(app: App, session: number): Promise<void> {
     await (await app.harness.conversation(session, context))!.waitForIdle(context);
 }
+
+async function handoffApp(enable: boolean) {
+    const dataDir = mkdtempSync(join(root, "handoff-fixture-"));
+    const replace = new Set<(event: FixtureReplacement) => unknown>();
+    const { LinkedSessionPeersDoc } = await import(join(checkout, "src", "server", "docs.ts"));
+    const adopt = (from: number, to: number, children: number[]) => app.commit(async (tx) => {
+        const { items } = await app.sessionsIn(tx);
+        assert.equal(items[from].archived, true, "the core checks that the predecessor is archived");
+        const prior = await tx.doc(LinkedSessionPeersDoc, from);
+        const next = await tx.doc(LinkedSessionPeersDoc, to);
+        for (const child of children) {
+            const link = items[child].linkedFrom;
+            assert.ok(link?.id === from || link?.id === to, "only a recorded child can move");
+            items[child].linkedFrom = { ...link, id: to };
+            for (const [address, peer] of Object.entries(prior.peers)) {
+                if (peer === child) next.peers[address] = child;
+            }
+        }
+    }, context);
+    fakeHandoffs.set(dataDir, { replace, adopt });
+    const app = await open(dataDir, enable, true);
+    const replaced = async (from: number, to: number, children: number[]) => {
+        if (replace.size === 0) return;
+        await adopt(from, to, children);
+        for (const emit of replace) await emit({ from, to, by: owner(app).id });
+    };
+    return { app, dataDir, replace, replaced };
+}
+
+async function handoffMain() {
+    const fmHome = await home();
+    const fixture = await handoffApp(true);
+    const { app } = fixture;
+    apps.push(app);
+    const id = await newSession(app, fmHome);
+    await workerMain({ app, fmHome, id });
+    const record = join(fmHome, "state", ".pocket-branch");
+    await until(() => readJsonFile(record)?.branch > 0, "the original supervision branch", LONG);
+    return { ...fixture, fmHome, id, branch: readJsonFile(record).branch };
+}
+
+const localPocketLock = (home: string) => readFileSync(join(home, "state", ".lock-session"), "utf8").trim();
+
+async function undoLast(app: App, from: number) {
+    const page = await app.commit((tx) => tx.scanEntries({ conversationId: from }, 200), context);
+    const last = page.items.find((entry) => entry.kind === "pi.user");
+    assert.ok(last, "Undo needs an actual stored user message");
+    return (await app.commands.undo(from, owner(app), { entryId: Number(last.id) })).id;
+}
+
+test("Undo hands the lock, branch and live worker over to the proven replacement", { timeout: 75_000 }, async () => {
+    const { app, fmHome, id, replaced, branch } = await handoffMain();
+    const wt = worktree("handoff-undo-worker");
+    const worker = await spawnWorker(fmHome, id, "undo-worker", wt);
+    await idle(app, worker);
+    await say(app, id, "the newest message for Undo");
+    await idle(app, id);
+    const ordinaryFork = (await app.commands.fork(id, owner(app), {})).id;
+    const successor = await undoLast(app, id);
+    await replaced(id, successor, [branch, worker]);
+    await until(() => localPocketLock(fmHome) === `pi-pocket:${successor}`, "the lock to move without sending the draft", LONG);
+    assert.equal(workerRecord(fmHome, "undo-worker").main, successor);
+    assert.equal(readJsonFile(join(fmHome, "state", ".pocket-branch")).main, successor);
+    await bridgeUp(fmHome, successor);
+    assert.ok(await watchTask(app, successor), "the replacement gets a watcher without sending the draft");
+    await say(app, ordinaryFork, "an ordinary fork cannot take over");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${successor}`);
+    await say(app, successor, "continue supervision here");
+    for (const args of [["send", "--text", "work for a long time"], ["interrupt"], ["kill"]]) {
+        const result = await bridgeCall(fmHome, successor, [...args, "--session", String(worker)]);
+        assert.equal(result.code, 0, `${args[0]}: ${result.out}${result.err}`);
+    }
+    assert.equal(app.sessionMeta(worker)?.archived, true);
+    assert.notEqual(await spawnWorker(fmHome, successor, "undo-worker", wt), worker);
+});
+
+test("plain archive admits only a new owner session and moves the recorded workers and branch", { timeout: 75_000 }, async () => {
+    const { app, fmHome, id, branch, replace } = await handoffMain();
+    const worker = await spawnWorker(fmHome, id, "archive-worker", worktree("handoff-archive-worker"));
+    await idle(app, worker);
+    const sibling = await newSession(app, fmHome);
+    // A replacement event attributed to anyone but the owner gives the sibling no authority.
+    for (const emit of replace) await emit({ from: id, to: sibling, by: "not-an-owner" });
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    await say(app, sibling, "existing sibling cannot claim an archived home");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+    const eligibleButTooLate = await newSession(app, fmHome);
+    await app.commands.updateSession(id, owner(app), { archived: false });
+    await say(app, eligibleButTooLate, "unarchive restores the original");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+    assert.equal(workerRecord(fmHome, "archive-worker").main, id);
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    const ordinaryFork = (await app.commands.fork(sibling, owner(app), {})).id;
+    await say(app, ordinaryFork, "a regular fork cannot claim");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+    const successor = await newSession(app, fmHome);
+    await say(app, successor, "claim archived firstmate");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${successor}`);
+    assert.equal(readJsonFile(join(fmHome, "state", ".pocket-branch")).branch, branch);
+    assert.equal(workerRecord(fmHome, "archive-worker").main, successor);
+    await bridgeUp(fmHome, successor);
+    const killed = await bridgeCall(fmHome, successor, ["kill", "--session", String(worker)]);
+    assert.equal(killed.code, 0, `${killed.out}${killed.err}`);
+});
+
+test("a runner keeps its generation, worker and owner index across Undo and archive handoffs", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {
+    const fmHome = await home({ runner: true });
+    optIn(fmHome);
+    rmSync(join(fmHome, "state", ".wake-queue"));
+    copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
+    writeFileSync(join(fmHome, "config", "backend"), "pi-pocket\n");
+    const { app, dataDir, replace, replaced } = await handoffApp(false);
+    const grants = enableRunnerWorkerGrants(app);
+    await app.setExtensionEnabled(owner(app), "firstmate.ts", true);
+    const remote = await runnerFixture(app, fmHome);
+    t.after(async () => { await remote.close(); await app.close(); });
+    await remote.connect();
+    const create = async () => {
+        const { id } = await app.commands.createSession(owner(app), { cwd: fmHome, runner: remote.link.id });
+        await app.commands.configure(id, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
+        return id;
+    };
+    const id = await create();
+    await app.setSubagentModels(owner(app), ["faux/faux-1"]);
+    await say(app, id, "start the runner home");
+    mkdirSync(join(fmHome, "state", ".watch.lock"));
+    const original = fixtureOwner(fmHome);
+    const formerSibling = await create();
+    const task = "runner-handoff-worker";
+    if (grants) {
+        const project = join(fmHome, "projects", "fixture-handoff");
+        mkdirSync(project, { recursive: true });
+        assert.equal(spawnSync("git", ["init", "-q", "-b", "main", project]).status, 0);
+        assert.equal(spawnSync("git", ["-C", project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"]).status, 0);
+        mkdirSync(join(fmHome, "data", task), { recursive: true });
+        writeFileSync(join(fmHome, "data", task, "brief.md"), "# Task\n\nInspect this worktree only.\n");
+        const result = await runnerToolCall(app, id, "worker", { operation: "spawn", task, args: [project, "--scout", "--model", "faux/faux-1"] });
+        assert.ok(workerRecord(fmHome, task), result);
+    } else t.diagnostic("This checkout lacks linked worker grants; tested the runner lock and owner index without a worker.");
+    const children = grants ? [workerRecord(fmHome, task).session] : [];
+    const index = join(dataDir, "firstmate-runner-owners.json");
+    const checkOwner = async (from: number, to: number) => {
+        assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${to}\t`), "the exact runner generation stays settled");
+        const { sessions } = readJsonFile(index);
+        assert.equal(sessions[from], undefined);
+        assert.equal(sessions[to].generation, fixtureGeneration(original));
+        assert.ok(await monitorTask(app, to), "the new owner receives the durable runner monitor");
+        if (grants) {
+            assert.equal(workerRecord(fmHome, task).main, to);
+            assert.equal(readJsonFile(join(dataDir, "firstmate-runner-workers.json"))[children[0]].main, to);
+            assert.ok((await app.linkedSessions.list(to)).some((row) => row.address === workerRecord(fmHome, task).address));
+        }
+    };
+    let from = id;
+    if (replace.size > 0) {
+        // This Pocket release only implements Undo on the server. Simulate the verified host event on a runner.
+        const fork = (await app.commands.fork(id, owner(app), { place: { runner: remote.link.id, cwd: fmHome } })).id;
+        await app.commands.updateSession(id, owner(app), { archived: true });
+        await replaced(id, fork, children);
+        await say(app, fork, "continue on the runner after Undo");
+        await checkOwner(id, fork);
+        from = fork;
+    }
+    await app.commands.updateSession(from, owner(app), { archived: true });
+    await say(app, formerSibling, "do not claim from a sibling");
+    assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
+    const next = await create();
+    await say(app, next, "take over the archived runner home");
+    await checkOwner(from, next);
+    if (grants) {
+        const sent = await runnerToolCall(app, next, "worker", { operation: "send", task, args: ["Verify runner handoff worked."] });
+        assert.doesNotMatch(sent, /refused|could not verify|failed|doorbell did not reach/i);
+        await until(async () => (await userTexts(app, children[0])).some((text) => text.includes("Firstmate instruction waiting:") && text.includes(`'${task}.inbox'`)),
+            "the adopted runner worker to receive the doorbell", LONG);
+    }
+});
 
 test("the Pocket bridge uses proc stat, revalidates memoized ancestry, and falls back to ps", { timeout: 90_000 }, async (t) => {
     const { id, fmHome } = await workerMain();

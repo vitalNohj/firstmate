@@ -44,6 +44,11 @@
 # owner, the same conversation re-acquires, and a restarted server's dead pid
 # is reclaimed like any stale owner.
 #
+# The drop-in alone publishes the short-lived .pocket-handoff receipt after
+# verifying a Pocket handoff. Its direct child invokes pocket-handoff <from>
+# with the destination's marker. This compares and moves only the sidecar,
+# under the usual claim mutex; it cannot acquire a free or different lock.
+#
 # A Pi Pocket runner owner occupies state/.lock as a directory, not a PID.
 # Only pi-pocket/runner-owner.sh can retire it; native acquisition refuses it.
 # Usage: fm-lock.sh           acquire; exit 1 unless ownership is verified
@@ -266,6 +271,24 @@ refuse_live_owner() {  # <recorded-pid>
   fi
   exit 1
 }
+
+if [ "${1:-}" = pocket-handoff ]; then
+  receipt="$STATE/.pocket-handoff"
+  from=${2:-}
+  to=${FM_PI_POCKET_CONVERSATION:-}
+  [ "$#" -eq 2 ] && [ "$PI_POCKET" -eq 1 ] && [ "$PPID" = "$me" ] \
+    && [[ "$from" =~ ^[1-9][0-9]*$ && "$to" =~ ^[1-9][0-9]*$ && "$from" != "$to" ]] || exit 1
+  fm_lock_acquire_wait_bounded "$CLAIM_LOCK" 2 || exit 1
+  CLAIM_LOCK_HELD=1
+  [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ -O "$receipt" ] \
+    && [ "$(cat "$receipt")" = "$me"$'\t'"$from"$'\t'"$to" ] \
+    && [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && [ "$(cat "$LOCK")" = "$me" ] \
+    && [ "$(fm_session_lock_recorded_session_id "$STATE")" = "$FM_PI_POCKET_SESSION_PREFIX$from" ] || exit 1
+  publish_lock_session_or_die
+  commit_lock_session
+  echo "lock acquired: harness pid $me"
+  exit 0
+fi
 
 if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
   old=$(cat "$LOCK" 2>/dev/null || true)
