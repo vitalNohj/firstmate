@@ -213,18 +213,18 @@ usage() {
   ' "$0"
 }
 
-BRIEF='' PROJECT='' BACKEND_ARG='' QUOTA_BACKEND='' RULES_PATH="$CONFIG/crew-dispatch.json" RULES=''
+BRIEF='' PROJECT='' BACKEND_ARG='' BACKEND_ERROR='' QUOTA_BACKEND='' RULES_PATH="$CONFIG/crew-dispatch.json" RULES=''
 NEVER_SEND_PATH="$CONFIG/dispatch-never-send"
 CRED_PATH="$CONFIG/dispatch-credential-sources.json"
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) [ $# -ge 2 ] || die "--project needs a value"; PROJECT=$2; shift 2 ;;
     --backend)
-      [ $# -ge 2 ] && [ -n "$2" ] || die "--backend needs a value"
+      if [ $# -lt 2 ] || [ -z "$2" ]; then BACKEND_ERROR='--backend needs a value'; break; fi
       BACKEND_ARG=$2; shift 2 ;;
     --backend=*)
       BACKEND_ARG=${1#--backend=}
-      [ -n "$BACKEND_ARG" ] || die "--backend needs a value"
+      if [ -z "$BACKEND_ARG" ]; then BACKEND_ERROR='--backend needs a value'; break; fi
       shift ;;
     --supports-credential-source)
       [ $# -ge 2 ] || die "--supports-credential-source needs a value"
@@ -248,6 +248,7 @@ if [ "$(basename -- "$BRIEF")" = brief.md ] && [ -n "$task_dir" ] && [ -n "$data
     rm -f -- "$TASK_RECORD" || die "could not clear the previous dispatch resolution: $TASK_RECORD"
   fi
 fi
+[ -z "$BACKEND_ERROR" ] || die "$BACKEND_ERROR"
 [ -z "$BACKEND_ARG" ] || fm_backend_validate_spawn "$BACKEND_ARG" || exit 2
 
 # ---- opt-in gate ---------------------------------------------------------------

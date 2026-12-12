@@ -1396,6 +1396,18 @@ assert_absent "$TASK_RECORD" "a configuration error leaves no task record to act
 mv "$RULES.keep" "$RULES"
 pass "task record: every exit-0 outcome records its decision for data/<id>/brief.md, and exit 2 records none"
 
+for backend_flag in --backend --backend=; do
+  reset_log
+  write_response "$RESPONSE" rule_4 0.9
+  TYPESAFE_API_KEY=$KEY run code out err "$TASK_BRIEF" --project pager
+  assert_equals clear "$(jq -r .status "$TASK_RECORD")" "setup creates a clear task record"
+  TYPESAFE_API_KEY=$KEY run code out err "$TASK_BRIEF" "$backend_flag"
+  expect_code 2 "$code" "$backend_flag without a value exits 2"
+  assert_contains "$err" '--backend needs a value' "$backend_flag names the missing value"
+  assert_absent "$TASK_RECORD" "$backend_flag clears the previous task record"
+done
+pass "task record: missing backend values clear a previous decision"
+
 # A home with FM_DATA_OVERRIDE keeps briefs outside $FM_HOME/data; fm-spawn.sh
 # reads the record there, so the resolver must write it there too.
 OVERRIDE_DATA="$TMP_ROOT/custom-records"
