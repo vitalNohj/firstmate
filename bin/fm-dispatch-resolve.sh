@@ -3,8 +3,10 @@
 # profile from a task brief with a configurable model provider, opt-in.
 #
 # Usage:
-#   fm-dispatch-resolve.sh <brief-file> [--project <name>]
+#   fm-dispatch-resolve.sh <brief-file> [--project <name>] [--backend <name>]
 #   fm-dispatch-resolve.sh --supports-credential-source <source>
+#   --backend selects the intended per-task backend as in fm-spawn.sh and is
+#   printed in the clear profile when supplied.
 #
 # Opt-in gate: FM_DISPATCH_PROVIDER and FM_DISPATCH_MODEL select the provider
 #   and model from the environment or $FM_HOME/.env (environment wins). With no
@@ -60,7 +62,8 @@
 #   candidate is unmeasured, never blocked), then the optional preferred_provider
 #   family restriction before spendPriority ranks the remaining candidates.
 #   An eligible but wholly unrankable preferred family escalates rather than
-#   authorizing another family.
+#   authorizing another family. For Pocket proxy lanes without a credential-bound
+#   quota read, see docs/pi-pocket-backend.md "Dispatch quota".
 #   The model never sees quota, catalogs, approvals, preferred_provider,
 #   confidence floors, `why`, or `use`. With no rules, it returns a non-clear
 #   result so firstmate keeps using the existing intake.
@@ -98,13 +101,12 @@
 #     preferred_provider: <family and preference or fallback decision, when applied>
 #     candidate: <harness>:<model> provider=.. scope=.. remaining=..% spendPriority=.. runway=.. -> eligible | eligible, unranked: <reason> | not eligible: <reason>
 #        (with the shared-quota opt-out: <harness>:<model> provider=.. -> eligible (quota ranking off: home declares a single shared quota))
-#     profile: --harness <h> [--model <m>] [--effort <e>]     (status clear only)
+#     profile: --harness <h> [--model <m>] [--effort <e>] [--backend <b>]  (status clear only)
 #   Task record: for <data>/<id>/brief.md, where <data> is FM_DATA_OVERRIDE,
 #   else $FM_HOME/data, every run first removes
 #   <data>/<id>/dispatch-resolution.json, then every outcome except exit 2 writes
-#   {"task", "status" (clear, ambiguous, escalate, error, or off), "profile"}
-#   there; profile holds harness, model, and effort on clear and is null
-#   otherwise. fm-spawn.sh reads it as the task's dispatch decision.
+#   the task decision there for fm-spawn.sh. See docs/configuration.md
+#   "Task record" for its profile and quota backend binding.
 #   clear     -> pass the profile line to fm-spawn.sh unless you state a reason to override
 #   ambiguous -> confidence below the floor; decide as today from the probabilities
 #   escalate  -> the rule requires captain approval, no candidate is rankable, or a genuine tie
@@ -114,7 +116,8 @@
 #   existing unreadable rules file, malformed rules, an unreadable or invalid
 #   credential source declaration, missing jq, an unknown provider, a selected
 #   non-typesafe provider without a model, an invalid TYPESAFE_BASE, or systemone
-#   without a valid base URL), which is actionable, never selected around.
+#   without a valid base URL, or an invalid backend), which is actionable,
+#   never selected around.
 #   The capability probe is the one other exit: 1 for an unsupported source.
 #
 # Environment:
@@ -147,6 +150,8 @@ CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
 # shellcheck source=bin/fm-quota-axi-lib.sh
 . "$SCRIPT_DIR/fm-quota-axi-lib.sh"
+# shellcheck source=bin/fm-backend.sh
+. "$SCRIPT_DIR/fm-backend.sh"
 # shellcheck source=bin/fm-control-lib.sh
 . "$SCRIPT_DIR/fm-control-lib.sh"
 # shellcheck source=bin/fm-env-lib.sh
@@ -173,7 +178,10 @@ die() { printf 'error: %s\n' "$1" >&2; exit 2; }
 record_task() {
   [ -n "$TASK_RECORD" ] || return 0
   if ! { jq -cn --arg task "$TASK_ID" --arg status "$1" --argjson profile "${2:-null}" \
-      '{task: $task, status: $status, profile: $profile}' > "$TASK_RECORD.tmp.$$" \
+      --arg backend "$QUOTA_BACKEND" '
+      {task: $task, status: $status, profile: $profile} +
+      (if $status == "clear" then {quota_backend: (if $backend == "" then null else $backend end)} else {} end)' \
+      > "$TASK_RECORD.tmp.$$" \
       && mv -f -- "$TASK_RECORD.tmp.$$" "$TASK_RECORD"; } 2>/dev/null; then
     rm -f -- "$TASK_RECORD.tmp.$$"
     echo "dispatch-resolve: could not write $TASK_RECORD" >&2
@@ -205,12 +213,21 @@ usage() {
   ' "$0"
 }
 
-BRIEF='' PROJECT='' RULES_PATH="$CONFIG/crew-dispatch.json" RULES=''
+BRIEF='' PROJECT='' BACKEND_ARG='' BACKEND_ERROR='' QUOTA_BACKEND='' RULES_PATH="$CONFIG/crew-dispatch.json" RULES=''
 NEVER_SEND_PATH="$CONFIG/dispatch-never-send"
 CRED_PATH="$CONFIG/dispatch-credential-sources.json"
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) [ $# -ge 2 ] || die "--project needs a value"; PROJECT=$2; shift 2 ;;
+    --backend)
+      if [ $# -lt 2 ]; then BACKEND_ERROR='--backend needs a value'; shift; continue; fi
+      BACKEND_ARG=$2
+      [ -n "$BACKEND_ARG" ] || BACKEND_ERROR='--backend needs a value'
+      shift 2 ;;
+    --backend=*)
+      BACKEND_ARG=${1#--backend=}
+      [ -n "$BACKEND_ARG" ] || BACKEND_ERROR='--backend needs a value'
+      shift ;;
     --supports-credential-source)
       [ $# -ge 2 ] || die "--supports-credential-source needs a value"
       if fm_credsrc_supported "$2"; then echo supported; exit 0; fi
@@ -233,6 +250,8 @@ if [ "$(basename -- "$BRIEF")" = brief.md ] && [ -n "$task_dir" ] && [ -n "$data
     rm -f -- "$TASK_RECORD" || die "could not clear the previous dispatch resolution: $TASK_RECORD"
   fi
 fi
+[ -z "$BACKEND_ERROR" ] || die "$BACKEND_ERROR"
+[ -z "$BACKEND_ARG" ] || fm_backend_validate_spawn "$BACKEND_ARG" || exit 2
 
 # ---- opt-in gate ---------------------------------------------------------------
 # declared_key <provider> <private variable>: set the variable from the source
@@ -629,19 +648,19 @@ jq -e --slurpfile rules "$RULES" '
 
 # ---- quota evidence: one quota-axi --json snapshot, skipped entirely under the
 # ---- shared-quota opt-out (a stub keeps the slurpfile contract intact) ---------
-SQ=false
-SHARED_QUOTA=$(jq -r '.shared_quota // false' "$RULES" 2>/dev/null) || SHARED_QUOTA=false
-if [ "$SHARED_QUOTA" = true ]; then
+SQ=$(jq -r '.shared_quota // false' "$RULES") || emit_error "could not read shared_quota"
+if [ "$SQ" = true ]; then
   printf '{"providers":[]}\n' > "$QUOTA"
-  SQ=true
 else
+  QUOTA_BACKEND=${BACKEND_ARG:-$(fm_backend_name)}
+  fm_backend_validate_spawn "$QUOTA_BACKEND" || exit 2
   command -v quota-axi >/dev/null 2>&1 || emit_error "quota-axi not installed"
   quota-axi --json > "$QUOTA" 2>/dev/null || emit_error "quota-axi --json failed"
   fm_quota_json_valid < "$QUOTA" || emit_error "quota-axi --json returned an invalid snapshot"
 fi
 
 # ---- resolution: declared gates + quota evidence + argmax, all in jq ------------
-RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg none_criterion "$DEFAULT_WHEN" --argjson pmap "$PMAP" --argjson sq "$SQ" \
+RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg none_criterion "$DEFAULT_WHEN" --argjson pmap "$PMAP" --argjson sq "$SQ" --arg quota_backend "$QUOTA_BACKEND" \
   --slurpfile resp "$RESP_FILE" --slurpfile rules "$RULES" --slurpfile quota "$QUOTA" "$FM_QUOTA_ROW_JQ"'
   ($resp[0]) as $r | ($rules[0]) as $cfg | ($quota[0]) as $q | ($r.answers.rule) as $a |
   def profiles($v): if ($v | type) == "array" then $v elif ($v | type) == "object" then [$v] else [] end;
@@ -650,6 +669,12 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
   def bare($m): ($m | split("/") | last);
   def provider_of($c): ($c.provider // $pmap[$c.harness] // null);
   def lane_of($c): quota_lane($c.harness; $c.model);
+  # Pocket trims model names. An omitted, default, or unqualified model does
+  # not rule out a proxy. A matching proxy label does not identify its key.
+  def unbound_pocket_route($c):
+    $quota_backend == "pi-pocket" and $c.harness == "pi" and
+    (($c.model // "" | gsub("^\\s+|\\s+$"; "")) as $model |
+      quota_lane($c.harness; $model) | IN("", "codex-lb", "codex-lb-1m"));
   def measured($p; $lane):
     (prov($p; $lane) != null and (["known", "partial"] | index(prov($p; $lane).quotaSemantics.status)) != null);
   def applicable($p; $lane; $m; $qs):
@@ -675,6 +700,9 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
     if $sq then
       {profile: $c, provider: $p, eligible: true, sq: true, reason: "ok"}
     elif $p == null then {profile: $c, eligible: false, reason: "no provider family for harness \($c.harness); declare provider on the profile"}
+    elif unbound_pocket_route($c) then
+      {profile: $c, provider: $p, eligible: true, unranked: true, pocket_quota_unknown: true,
+       reason: "Pocket route has no credential-bound quota read; runway and spendPriority unknown"}
     elif prov($p; $lane) == null then
       {profile: $c, provider: $p, eligible: true, unranked: true,
        reason: (if any($q.providers[]; .provider == $p)
@@ -744,7 +772,11 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
    end) as $fb |
   (if $fb.to then $fb.to else $picked end) as $choice |
   (rule_at($choice)) as $rule |
-  (if $sq or $rule == null then "none" else floor_state($rule.floor; $rule.floor.provider; "") end) as $rule_floor_state |
+  # A rule floor has no route binding. Do not let it select a default before
+  # the resolution accounts for the unbound Pocket profiles in the rule.
+  (if $sq or $rule.floor == null then "none"
+   elif any(profiles($rule.use)[]; unbound_pocket_route(.)) then "unknown"
+   else floor_state($rule.floor; $rule.floor.provider; "") end) as $rule_floor_state |
   (if $choice != "default" and $rule == null then []
    elif $rule == null then profiles($cfg.default // null)
    else profiles($rule.use)
@@ -785,7 +817,10 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
          else "fall back; every matched family candidate is ineligible" end))} end)) as $ev |
     ([$pool[] | select(.eligible and ((.unranked // false) | not))]) as $elig |
     ([$cands[] | select(.unranked)]) as $unranked |
-    if ($elig | length) == 0 then $ev + {status: "escalate",
+    if any($pool[]; .pocket_quota_unknown) then $ev + {status: "escalate",
+      reason: "Pocket route quota is unknown; uncertainty does not authorize a profile choice",
+      note: $sel.note, candidates: $cands}
+    elif ($elig | length) == 0 then $ev + {status: "escalate",
       reason: ("no rankable eligible candidate" +
         (if ($preferred | length) > 0 then " in preferred provider \($cfg.preferred_provider); uncertainty does not authorize fallback" else "" end)),
       note: $sel.note, candidates: $cands}
@@ -801,7 +836,7 @@ RESULT=$(jq -n --arg floor "$CONFIDENCE_FLOOR" --argjson lat "$LAT_MS" --arg non
     end
   end') || emit_error "resolution failed"
 
-TEXT=$(jq -r '
+TEXT=$(jq -r --arg backend "$BACKEND_ARG" '
   def flat: tostring | gsub("[\t\r\n]"; " ");
   def show($value): ($value // "-") | flat;
   def shell_arg: flat | @sh;
@@ -822,7 +857,8 @@ TEXT=$(jq -r '
       + "  -> " + (if .unranked then "eligible, unranked: \(.reason | flat): disclosed uncertainty" elif .sq then "eligible (quota ranking off: home declares a single shared quota)" elif .eligible then "eligible" else "not eligible: \(.reason | flat)" end)),
   (if .chosen then "  profile: --harness \(.chosen.profile.harness | shell_arg)"
       + (if .chosen.profile.model then " --model \(.chosen.profile.model | shell_arg)" else "" end)
-      + (if .chosen.profile.effort then " --effort \(.chosen.profile.effort | shell_arg)" else "" end) else empty end)' <<<"$RESULT") || emit_error "output rendering failed"
+      + (if .chosen.profile.effort then " --effort \(.chosen.profile.effort | shell_arg)" else "" end)
+      + (if $backend != "" then " --backend \($backend | shell_arg)" else "" end) else empty end)' <<<"$RESULT") || emit_error "output rendering failed"
 STATUS=$(jq -r '.status' <<<"$RESULT") || emit_error "status rendering failed"
 PROFILE=$(jq -c 'if .chosen then .chosen.profile | {harness, model: (.model // null), effort: (.effort // null)} else null end' <<<"$RESULT") \
   || emit_error "profile rendering failed"

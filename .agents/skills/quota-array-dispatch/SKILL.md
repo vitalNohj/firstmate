@@ -85,6 +85,7 @@ You establish the remaining relations yourself, in the open, from the candidate'
 
 Confirm the catalog lists the candidate's model and record the provider family it reports.
 A model the catalog does not list is concrete contradictory evidence: block that candidate and quote the catalog result.
+For a worker that will start through Pi Pocket, apply the [Pocket proxy quota boundary](../../../docs/pi-pocket-backend.md#dispatch-quota) before matching vendor rows or authentication evidence.
 Apply quota at the granularity the vendor actually supplies.
 A provider-level or `all_models`/`all_products` scope bounds every model you established in that family within the candidate's matched account, including one with no window of its own.
 A named-model or named-product scope is an additional bound for that model alone.

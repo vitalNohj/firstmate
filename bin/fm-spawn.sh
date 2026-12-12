@@ -3249,12 +3249,6 @@ case "$ARG3" in
   ;;
 esac
 
-# Pocket must reject incompatible profiles before native runtime discovery,
-# account checks, or provisioning. Its server is the model/effort authority.
-if [ "$BACKEND" = pi-pocket ]; then
-  fm_backend_pi_pocket_preflight "$HARNESS" "$MODEL" "$EFFORT" "$CONFIG" "$RAW_LAUNCH" || exit 1
-fi
-
 case "$DISPATCH_OVERRIDE" in *[![:print:]]*) echo 'error: --dispatch-override must be a printable reason' >&2; exit 1 ;; esac
 DISPATCH_RECORD="$DATA/$ID/dispatch-resolution.json"
 if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -f "$CONFIG/crew-dispatch.json" ]; then
@@ -3262,22 +3256,36 @@ if [ "$KIND" != secondmate ] && [ "$RELAUNCH" -eq 0 ] && [ -f "$CONFIG/crew-disp
     echo "error: config/crew-dispatch.json is active and task $ID has no recorded dispatch resolution; run bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name> first" >&2
     exit 1
   fi
-  dispatch_fields=$(jq -r --arg id "$ID" '
+  dispatch_fields=$(jq -r --arg id "$ID" --arg backend "$BACKEND" '
     select(.task == $id and (.status | IN("clear", "ambiguous", "escalate", "error", "off"))
       and (if .status == "clear" then (.profile.harness | type) == "string" and .profile.harness != "" else true end))
-    | .status, (.profile.harness // ""), (.profile.model // ""), (.profile.effort // "")' "$DISPATCH_RECORD" 2>/dev/null) || dispatch_fields=
-  { read -r dispatch_status; read -r selected_harness; read -r selected_model; read -r selected_effort; } <<<"$dispatch_fields" || true
+    # Explicit null means no quota ranking; an old record lacks the field.
+    | (if has("quota_backend") then .quota_backend == null or .quota_backend == $backend
+       else $backend != "pi-pocket" end),
+      .status, (.profile.harness // ""), (.profile.model // ""), (.profile.effort // "")' "$DISPATCH_RECORD" 2>/dev/null) || dispatch_fields=
+  { read -r dispatch_backend_matches; read -r dispatch_status; read -r selected_harness; read -r selected_model; read -r selected_effort; } <<<"$dispatch_fields" || true
   if [ -z "$dispatch_status" ]; then
     echo "error: malformed dispatch resolution $DISPATCH_RECORD for task $ID; rerun bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --project <name>" >&2
     exit 1
   fi
-  if [ "$dispatch_status" = clear ] && [ -z "$DISPATCH_OVERRIDE" ] \
-    && { [ "$RAW_LAUNCH" -eq 1 ] || [ "$HARNESS" != "$selected_harness" ] \
+  if [ "$dispatch_status" = clear ] && [ -z "$DISPATCH_OVERRIDE" ]; then
+    if [ "$dispatch_backend_matches" != true ]; then
+      echo "error: recorded dispatch quota is not bound to backend $BACKEND; rerun bin/fm-dispatch-resolve.sh $DATA/$ID/brief.md --backend $BACKEND, or choose manually with --dispatch-override <reason>" >&2
+      exit 1
+    fi
+    if [ "$RAW_LAUNCH" -eq 1 ] || [ "$HARNESS" != "$selected_harness" ] \
       || { [ -n "$selected_model" ] && [ "${MODEL:-}" != "$selected_model" ]; } \
-      || { [ -n "$selected_effort" ] && [ "${EFFORT:-}" != "$selected_effort" ]; }; }; then
-    echo "error: launch flags do not match the clear dispatch selection --harness $selected_harness${selected_model:+ --model $selected_model}${selected_effort:+ --effort $selected_effort} recorded in $DISPATCH_RECORD; pass those flags with no raw launch command, or record this task's override with --dispatch-override <reason>" >&2
-    exit 1
+      || { [ -n "$selected_effort" ] && [ "${EFFORT:-}" != "$selected_effort" ]; }; then
+      echo "error: launch flags do not match the clear dispatch selection --harness $selected_harness${selected_model:+ --model $selected_model}${selected_effort:+ --effort $selected_effort} recorded in $DISPATCH_RECORD; pass those flags with no raw launch command, or record this task's override with --dispatch-override <reason>" >&2
+      exit 1
+    fi
   fi
+fi
+
+# Pocket must reject incompatible profiles before native runtime discovery,
+# account checks, or provisioning. Its server is the model/effort authority.
+if [ "$BACKEND" = pi-pocket ]; then
+  fm_backend_pi_pocket_preflight "$HARNESS" "$MODEL" "$EFFORT" "$CONFIG" "$RAW_LAUNCH" || exit 1
 fi
 
 # muse, gemini, devin, commandcode, polytoken, cortex, and kiro are verified as CREWMATE/SCOUT adapters only. A secondmate is

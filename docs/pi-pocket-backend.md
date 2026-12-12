@@ -178,6 +178,23 @@ A missing or nonresponsive bridge also refuses.
 A refused relaunch leaves the original worker running and unarchived, with its instructions and task binding unchanged.
 The actual start repeats its admission checks because eligibility can change after preflight; a later refusal still preserves the worktree and progress note but cannot restore a stopped conversation.
 
+## Dispatch quota
+
+Pocket can show the last quota headers it saw under a provider id in the owner-only Usage left panel.
+The display windows have rounded percentages and do not bind the sample to the proxy credential and exact worker route.
+The public extension host has model availability and spend holds, but no read for provider quota scoped to a linked start.
+The worker bridge preflight is an eligibility check, not a quota read.
+
+For `codex-lb/` and `codex-lb-1m/` Pi models on this backend, do not substitute the Pocket display, a native vendor sign-in or quota row, or a row that only has a matching label.
+The same restriction applies to an omitted, `default`, or unqualified model, because the profile does not establish that the worker stays off the proxy.
+When quota ranking is on, report quota, runway, and `spendPriority` as unknown; this is not a login failure.
+A rule-level quota floor is unverifiable when the rule includes one of these routes, so it cannot trigger a switch to the default profile.
+After the dispatch gates and provider preference, an eligible route with this uncertainty does not authorize an automatic choice of another model.
+
+A quota read needs a public, bounded, read-only Pocket host capability for the exact linked-start model that uses its selected proxy credential without returning that credential.
+It must preserve the applicable key, model, and account or pool scopes, report the observation and reset times for each window, and distinguish hidden, stale, and missing facts from exhaustion.
+The existing owner-authenticated worker bridge can then return those facts to the [dispatch intake](../.agents/skills/quota-array-dispatch/SKILL.md) without exposing proxy credentials or computing a rank.
+
 ## Spawn
 
 `fm-spawn --backend pi-pocket` runs these steps in order:
