@@ -186,9 +186,10 @@ The public extension host has model availability and spend holds, but no read fo
 The worker bridge preflight is an eligibility check, not a quota read.
 
 For `codex-lb/` and `codex-lb-1m/` Pi models on this backend, do not substitute the Pocket display, a native vendor sign-in or quota row, or a row that only has a matching label.
-When quota ranking is on, report quota, runway, and `spendPriority` as unknown.
-This does not block the model as a login failure.
-After the dispatch gates and provider preference, an eligible proxy model with unknown quota does not authorize an automatic choice of another model.
+The same restriction applies to an omitted, `default`, or unqualified model, because the profile does not establish that the worker stays off the proxy.
+When quota ranking is on, report quota, runway, and `spendPriority` as unknown; this is not a login failure.
+A rule-level quota floor is unverifiable when the rule includes one of these routes, so it cannot trigger a switch to the default profile.
+After the dispatch gates and provider preference, an eligible route with this uncertainty does not authorize an automatic choice of another model.
 
 A quota read needs a public, bounded, read-only Pocket host capability for the exact linked-start model that uses its selected proxy credential without returning that credential.
 It must preserve the applicable key, model, and account or pool scopes, report the observation and reset times for each window, and distinguish hidden, stale, and missing facts from exhaustion.

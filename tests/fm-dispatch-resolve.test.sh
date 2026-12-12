@@ -10,6 +10,7 @@
 # no call at all.
 set -u
 unset TYPESAFE_BASE
+export FM_BACKEND=tmux
 
 # shellcheck source=tests/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -1877,9 +1878,9 @@ for scenario in claude-exhausted codex-exhausted different-credential hidden sta
   TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" QUOTA_AXI_FIXTURE="$POCKET_QUOTA" run code out err "$BRIEF"
   expect_code 0 "$code" "Pocket $scenario exits 0"
   assert_contains "$out" '  status: escalate' "Pocket $scenario cannot authorize a profile choice"
-  assert_contains "$out" '  reason: Pocket proxy quota is unknown' "Pocket $scenario names the missing evidence"
+  assert_contains "$out" '  reason: Pocket route quota is unknown' "Pocket $scenario names the missing evidence"
   for candidate in 'claude-opus-5-5  provider=claude' 'gpt-6.2-sol  provider=codex'; do
-    assert_contains "$out" "candidate: pi:codex-lb-1m/$candidate  -> eligible, unranked: Pocket proxy route has no credential-bound quota read; runway and spendPriority unknown" "Pocket $scenario keeps $candidate unknown"
+    assert_contains "$out" "candidate: pi:codex-lb-1m/$candidate  -> eligible, unranked: Pocket route has no credential-bound quota read; runway and spendPriority unknown" "Pocket $scenario keeps $candidate unknown"
   done
   assert_not_contains "$out" '  profile:' "Pocket $scenario does not switch models"
   assert_equals '--json' "$(cat "$LOG/quota-axi.calls")" "Pocket $scenario reads the typed snapshot once"
@@ -1906,11 +1907,49 @@ assert_contains "$out" 'candidate: pi:codex-lb/claude-opus-5-5  provider=claude 
 assert_contains "$out" 'candidate: pi:openai-codex/gpt-6.2-sol  provider=codex  scope=all_models  remaining=31%' 'a direct route keeps its existing quota evidence'
 assert_not_contains "$out" '  profile:' 'unknown Pocket proxy quota is not a reason to switch to a direct route'
 
+# A rule floor used to select the rankable default before either proxy was evaluated.
+jq '.rules[0].floor = {provider:"claude", scope:"model:fable", min_percent:20} |
+  .default = {harness:"pi", model:"openai-codex/gpt-6.2-sol", provider:"codex"}' \
+  "$TMP_ROOT/pocket-original-rules.json" > "$POCKET_RULES"
+TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" run code out err "$TASK_BRIEF"
+assert_contains "$out" '  status: escalate' 'an ambient shortfall cannot authorize the direct default on Pocket'
+assert_contains "$out" 'floor claude/model:fable is unverifiable' 'Pocket reports uncertainty rather than the ambient shortfall'
+assert_not_contains "$out" 'fall through to default' 'an unbound rule floor does not select the default'
+assert_not_contains "$out" '  profile:' 'an unbound rule floor emits no profile'
+
+TYPESAFE_API_KEY=$KEY FM_BACKEND=pi-pocket FM_CONFIG_OVERRIDE="$POCKET_CONFIG" \
+  run code out err "$TASK_BRIEF" --backend=tmux
+assert_contains "$out" 'floor model:fable below 20%: fall through to default' 'non-Pocket reads the same floor'
+assert_contains "$out" "  profile: --harness 'pi' --model 'openai-codex/gpt-6.2-sol' --backend 'tmux'" 'non-Pocket selects the measured default and forwards the override'
+assert_equals tmux "$(jq -r '.quota_backend' "$TASK_RECORD")" 'the quota-ranked selection records the actual backend'
+pass 'Pocket does not use an unbound rule floor to fall through to a rankable default'
+
+for model in '' default '   ' gpt-6.2-sol ' codex-lb-1m/gpt-6.2-sol '; do
+  jq --arg model "$model" '.rules[0].use = {harness:"pi", provider:"codex"} +
+    (if $model == "" then {} else {model:$model} end)' "$TMP_ROOT/pocket-original-rules.json" > "$POCKET_RULES"
+  TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" run code out err "$TASK_BRIEF"
+  assert_contains "$out" '  status: escalate' "Pocket model '$model' does not borrow quota"
+  assert_contains "$out" 'eligible, unranked' "Pocket model '$model' discloses uncertainty"
+  assert_not_contains "$out" '  profile:' "Pocket model '$model' emits no profile"
+  jq -e '.status == "escalate" and .profile == null' "$TASK_RECORD" >/dev/null || fail 'spawn sees no quota-ranked profile'
+done
+pass 'Pocket default, omitted, unqualified, and padded proxy models cannot borrow ambient quota'
+
+printf 'tmux\n' > "$POCKET_CONFIG/backend"
+cp "$TMP_ROOT/pocket-original-rules.json" "$POCKET_RULES"
+TYPESAFE_API_KEY=$KEY FM_BACKEND=tmux FM_CONFIG_OVERRIDE="$POCKET_CONFIG" \
+  run code out err "$TASK_BRIEF" --backend pi-pocket
+expect_code 0 "$code" 'the per-task backend is accepted by the resolver'
+assert_contains "$out" '  status: escalate' 'the per-task Pocket override beats the non-Pocket environment and home'
+assert_not_contains "$out" '  profile:' 'the per-task Pocket override prevents an ambient quota choice'
+
 jq '.shared_quota = true' "$TMP_ROOT/pocket-original-rules.json" > "$POCKET_RULES"
 reset_log
-TYPESAFE_API_KEY=$KEY FM_BACKEND='' FM_CONFIG_OVERRIDE="$POCKET_CONFIG" run code out err "$BRIEF"
-assert_contains "$out" "  profile: --harness 'pi' --model 'codex-lb-1m/claude-opus-5-5' --effort 'high'" 'Pocket shared quota keeps declared order'
+TYPESAFE_API_KEY=$KEY FM_BACKEND=tmux FM_CONFIG_OVERRIDE="$POCKET_CONFIG" \
+  run code out err "$TASK_BRIEF" --backend pi-pocket
+assert_contains "$out" "  profile: --harness 'pi' --model 'codex-lb-1m/claude-opus-5-5' --effort 'high' --backend 'pi-pocket'" 'Pocket shared quota keeps declared order and the backend override'
 assert_absent "$LOG/quota-axi.calls" 'Pocket shared quota does not perform a quota read'
+jq -e 'has("quota_backend") and .quota_backend == null' "$TASK_RECORD" >/dev/null || fail 'shared-quota selection explicitly records that quota did not select it'
 pass 'Pocket proxy dispatch separates missing quota from exhaustion and leaves other route evidence intact'
 
 # --- quota-axi is read exactly once --------------------------------------------

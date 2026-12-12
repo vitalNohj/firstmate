@@ -385,6 +385,32 @@ test_spawn_preflight_refuses_before_lease() {
   done
 }
 
+test_spawn_checks_dispatch_quota_backend() {
+  local id out rc binding
+  id=$(uid ppdispatch)
+  pp_case dispatch '{"models":["faux/faux-1"]}'
+  pp_spawn_setup "$id"
+  printf '%s\n' '{"rules":[{"when":"Test","use":{"harness":"pi","model":"faux/faux-1","provider":"codex"}}]}' > "$CONFIG/crew-dispatch.json"
+  for binding in tmux legacy pi-pocket; do
+    jq -cn --arg id "$id" --arg binding "$binding" '
+      {task: $id, status:"clear", profile:{harness:"pi", model:"faux/faux-1", effort:null}} +
+      (if $binding == "legacy" then {} else {quota_backend:$binding} end)' > "$DATA/$id/dispatch-resolution.json"
+    out=$(FM_BACKEND=tmux pp_spawn "$id" --scout --model faux/faux-1 --backend pi-pocket); rc=$?
+    if [ "$binding" = pi-pocket ]; then
+      expect_code 0 "$rc" "a Pocket decision can launch on Pocket: $out"
+      assert_equals 'spawn configure send' "$(pp_verbs)" 'a matching decision starts the chosen worker'
+    else
+      expect_code 1 "$rc" "a $binding decision must not launch on Pocket: $out"
+      assert_contains "$out" 'recorded dispatch quota is not bound to backend pi-pocket' 'the refusal names the binding mismatch'
+      assert_contains "$out" '--backend pi-pocket' 'the refusal explains how to resolve for the actual backend'
+      assert_absent "$STATE/$id.meta" 'a refused launch does not publish a task'
+      [ ! -s "$CASE_DIR/treehouse.log" ] || fail 'a refused launch does not lease a worktree'
+      [ -z "$(pp_verbs)" ] || fail 'a refused launch does not start a Pocket worker'
+    fi
+  done
+  pass 'Pocket spawn accepts a matching quota backend and refuses a different or legacy binding'
+}
+
 test_spawn_starts_session_and_submits_brief() {
   local id out rc
   id=$(uid ppspawn)
@@ -547,6 +573,7 @@ test_spawn_refuses_secondmate_and_other_harness() {
 }
 
 test_relaunch_preflight_preserves_current_worker
+test_spawn_checks_dispatch_quota_backend
 test_spawn_preflight_refuses_before_lease
 test_registered_explicit_only
 test_runtime_check_needs_bridge_and_identity
