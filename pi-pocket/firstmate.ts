@@ -15,7 +15,7 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -395,18 +395,21 @@ const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
 /** What the drop-in saw of owner-made roots and archives, in Pocket's data folder, so a restart keeps it. */
 const HANDOFF_OBSERVATIONS = "firstmate-handoff-observations.json";
-const OBSERVATIONS_KEPT = 1024;
 type Observations = { order: number; roots: Record<string, { person: string; order: number }>; archives: Record<string, number> };
 
 function loadObservations(path: string | undefined): Observations {
     const empty: Observations = { order: 0, roots: {}, archives: {} };
     if (path === undefined) return empty;
-    let saved: Partial<Observations>;
+    let parsed: unknown;
     try {
-        saved = JSON.parse(readFileSync(path, "utf8")) as Partial<Observations>;
+        parsed = JSON.parse(readFileSync(path, "utf8"));
     } catch {
         return empty;
     }
+    const object = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!object(parsed)) return empty;
+    const saved = parsed as Partial<Observations>;
+    if (!object(saved.roots ?? {}) || !object(saved.archives ?? {})) return empty;
     const order = Number.isSafeInteger(saved.order) && saved.order! > 0 ? saved.order! : 0;
     const valid = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= order;
     const roots: Observations["roots"] = {};
@@ -446,14 +449,25 @@ function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
     // The events arrive once. An archive before a restart must still let the next owner root claim after it.
     const path = typeof host.dataDir === "string" ? join(host.dataDir, HANDOFF_OBSERVATIONS) : undefined;
     const saved = loadObservations(path);
+    // Save before the event handler returns: Pocket does not send an event again after a restart.
+    // An archive stays only while Pocket keeps that session archived, so Pocket's own sessions bound the record.
+    // A root claims only an archive older than itself, so a root older than every archive can never claim.
     const save = () => {
         if (path === undefined) return;
-        const newest = <V>(map: Map<number, V>, orderOf: (value: V) => number) =>
-            Object.fromEntries([...map].sort(([, a], [, b]) => orderOf(b) - orderOf(a)).slice(0, OBSERVATIONS_KEPT));
-        const snapshot: Observations = { order, roots: newest(roots, (root) => root.order), archives: newest(archives, (at) => at) };
-        void changeRecord(path, () => writeJson(path, snapshot)).catch((error: unknown) => {
+        const oldest = Math.min(...archives.values());
+        const snapshot: Observations = {
+            order,
+            roots: Object.fromEntries([...roots].filter(([, root]) => root.order > oldest)),
+            archives: Object.fromEntries(archives),
+        };
+        const staged = `${path}.tmp-${SERVER_PID}-${randomUUID()}`;
+        try {
+            writeFileSync(staged, `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
+            renameSync(staged, path);
+        } catch (error) {
+            rmSync(staged, { force: true });
             host.notice?.("warning", `Firstmate could not save what it saw of a session archive, so a restart may lose it: ${(error as Error).message}`);
-        });
+        }
     };
     const roots = new SavedMap(Object.entries(saved.roots).map(([id, root]) => [Number(id), root]), save);
     const archives = new SavedMap(Object.entries(saved.archives).map(([id, at]) => [Number(id), at]), save);
@@ -493,7 +507,7 @@ function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
                 archives.delete(conversationId);
             }));
         } catch {
-            // The record keeps only the newest entries, so it stays bounded without the event.
+            // Without the event, a removed archived session keeps its small entry.
         }
         try {
             // Pocket rejects unknown events. Stay compatible with declarations and servers from before Undo handoff.
