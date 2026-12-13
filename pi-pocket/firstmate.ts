@@ -3532,7 +3532,8 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
 
 type Adoptable = { session: number; address?: string };
 type AdoptedChild = { session: ConversationId; address: string };
-type AdoptionRequest = { from: ConversationId; sessions: ConversationId[]; replayOnly?: true };
+type AdoptionTarget = { session: ConversationId; address?: never } | { address: string; session?: never };
+type AdoptionRequest = { from: ConversationId; workers: AdoptionTarget[]; replayOnly?: true };
 
 function adoptable(value: unknown): value is Adoptable {
     if (value === null || typeof value !== "object") return false;
@@ -3550,16 +3551,25 @@ function newAdoption(children: Adoptable[]): ArchiveAdoption {
 
 /** Pocket commits the whole family or none. Recovery can look up the exact receipt without starting a move. */
 function adoptArchived(host: Partial<Host>) {
-    const linked = host.linkedSessions as (LinkedSessions & {
-        adoptBatch?: (source: ConversationId, request: AdoptionRequest, key: string) => Promise<AdoptedChild[] | null>;
+    const linked = host.linkedSessions as (Omit<LinkedSessions, "adopt"> & {
+        adopt?: (source: ConversationId, request: AdoptionRequest, key: string) => Promise<AdoptedChild[] | null>;
     }) | undefined;
-    if (typeof linked?.adoptBatch !== "function") return undefined;
+    if (typeof linked?.adopt !== "function") return undefined;
     return async ({ from, to, adoption }: Handoff, authorized: boolean) => {
         if (adoption === undefined) throw new Error("no adoption is pending");
         const { children, key } = adoption;
-        const receipt = await linked.adoptBatch!(pocketId(to), {
-            from: pocketId(from), sessions: children.map(({ session }) => pocketId(session)), ...(authorized ? {} : { replayOnly: true }),
-        }, key);
+        const request = { from: pocketId(from), workers: children.map(({ session }) => ({ session: pocketId(session) })) };
+        const replay = () => linked.adopt!(pocketId(to), { ...request, replayOnly: true }, key);
+        let receipt: AdoptedChild[] | null;
+        try {
+            receipt = authorized ? await linked.adopt!(pocketId(to), request, key) : await replay();
+        } catch (error) {
+            // A definite Pocket refusal can clear an uncommitted intent. Keep it on an ambiguous
+            // failure so the same destination can recover the receipt after a lost reply.
+            const status = (error as { status?: unknown } | null)?.status;
+            if (!authorized || typeof status !== "number" || status < 400 || status >= 500) throw error;
+            receipt = await replay();
+        }
         if (receipt === null) return undefined;
         const addresses = new Map(receipt.map(({ session, address }) => [Number(session), address] as const));
         if (receipt.length !== children.length || addresses.size !== children.length || children.some(({ session, address }) => {

@@ -433,7 +433,7 @@ const route = (request: unknown) => {
 };
 
 type FixtureReplacement = { from: number; to: number; by: string };
-type FixtureAdoption = { from: number; sessions: number[]; replayOnly?: boolean };
+type FixtureAdoption = { from: number; workers: { session: number }[]; replayOnly?: boolean };
 type FixtureReceipt = { session: number; address: string }[] | null;
 type HandoffFixture = {
     replace: Set<(event: FixtureReplacement) => unknown>;
@@ -456,15 +456,15 @@ export { pocketApi, remoteSessions };
 export default function (host, web) {
     const fixture = globalThis[Symbol.for("firstmate.tests.handoffs")].get(host.dataDir);
     const linked = host.linkedSessions;
-    const real = typeof linked?.adoptBatch === "function";
+    const real = typeof linked?.adopt === "function";
     return create({ ...host,
         on(name, listener) {
             if (real || name !== "session.replaced") return host.on(name, listener);
             fixture.replace.add(listener);
             return () => fixture.replace.delete(listener);
         },
-        linkedSessions: { ...linked, adoptBatch(to, request, key) {
-            const call = () => real ? linked.adoptBatch(to, request, key) : fixture.adopt(to, request, key);
+        linkedSessions: { ...linked, adopt(to, request, key) {
+            const call = () => real ? linked.adopt(to, request, key) : fixture.adopt(to, request, key);
             return fixture.aroundAdoption === undefined ? call() : fixture.aroundAdoption(call, to, request);
         } },
     }, web);
@@ -2898,10 +2898,10 @@ async function handoffApp(enable: boolean) {
     const receipts = new Map<string, NonNullable<FixtureReceipt>>();
     const fixture: HandoffFixture = {
         replace,
-        async adopt(to, { from, sessions, replayOnly }, key) {
+        async adopt(to, { from, workers, replayOnly }, key) {
             const previous = receipts.get(key);
             if (previous !== undefined || replayOnly) return previous ?? null;
-            const receipt = await move(from, to, sessions);
+            const receipt = await move(from, to, workers.map(({ session }) => session));
             if (receipt !== null) receipts.set(key, receipt);
             return receipt;
         },
@@ -3057,7 +3057,7 @@ read -r -t 25 unused || true`, "fixture-lock", fmHome], { stdio: ["pipe", "pipe"
     const finishBatch = new Promise<void>((resolve) => { finish = resolve; });
     fixture.aroundAdoption = async (call, to, request) => {
         assert.equal(to, next);
-        assert.deepEqual([...request.sessions].sort(), [branch, worker].sort());
+        assert.deepEqual(request.workers.map(({ session }) => session).sort(), [branch, worker].sort());
         entered();
         await finishBatch;
         return call();
