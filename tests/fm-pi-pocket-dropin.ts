@@ -3035,6 +3035,87 @@ test("plain archive admits only a new owner session and moves the recorded worke
     assert.equal(killed.code, 0, `${killed.out}${killed.err}`);
 });
 
+/** Archive main, then restart Pocket as a new server process: the lock still names the old, now dead, server. */
+async function archiveAndRestart() {
+    const main = await handoffMain();
+    const { app, dataDir, fmHome, id } = main;
+    const worker = await spawnWorker(fmHome, id, "restart-archive", worktree("restart-archive"));
+    await idle(app, worker);
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    await app.close();
+    writeFileSync(join(fmHome, "state", ".lock"), `${String(spawnSync("bash", ["-c", "exit 0"]).pid)}\n`);
+    const restarted = await open(dataDir, true, true);
+    apps.push(restarted);
+    return { ...main, app: restarted, worker };
+}
+
+async function assertAdopted(app: App, fmHome: string, from: number, to: number, branch: number, worker: number) {
+    const state = join(fmHome, "state");
+    await until(() => !existsSync(join(state, ".pocket-handoff.json")), "the handoff to finish", LONG);
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${to}`);
+    assert.equal(readFileSync(join(state, ".lock"), "utf8").trim(), String(process.pid));
+    assert.equal(workerRecord(fmHome, "restart-archive").main, to);
+    assert.equal(readJsonFile(join(state, ".pocket-branch")).main, to);
+    assert.equal(app.sessionMeta(worker)?.linkedFrom?.id, to);
+    assert.equal(app.sessionMeta(branch)?.linkedFrom?.id, to);
+    assert.ok(await watchTask(app, to), "the new main runs the watcher");
+    await bridgeUp(fmHome, to);
+    const delivered = await bridgeCall(fmHome, to, ["send", "--session", String(worker), "--text", "continue under the new main"]);
+    assert.equal(delivered.code, 0, `${delivered.out}${delivered.err}`);
+    const refused = await bridgeCall(fmHome, from, ["send", "--session", String(worker), "--text", "the archived main"]);
+    assert.notEqual(refused.code, 0, "the archived main no longer directs the worker");
+}
+
+test("an archive before a Pocket restart still hands the workers and branch to the next owner session", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, worker } = await archiveAndRestart();
+    const successor = await newSession(app, fmHome);
+    await say(app, successor, "supervise the archived home");
+    await assertAdopted(app, fmHome, id, successor, branch, worker);
+});
+
+test("a new owner session that already reclaimed the stale lock still adopts the archived main's workers", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, worker } = await archiveAndRestart();
+    const successor = await newSession(app, fmHome);
+    // The session start reclaims a dead server's lock by itself, before any handoff moved the workers.
+    const reclaimed = spawnSync("bash", [join(fmHome, "bin", "fm-lock.sh")], {
+        cwd: fmHome, encoding: "utf8", timeout: 5000,
+        env: { HOME: fmHome, PATH: process.env.PATH, FM_HOME: fmHome,
+            FM_PI_POCKET_SERVER_PID: String(process.pid), FM_PI_POCKET_CONVERSATION: String(successor) },
+    });
+    assert.equal(reclaimed.status, 0, reclaimed.stderr);
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${successor}`);
+    assert.equal(workerRecord(fmHome, "restart-archive").main, id);
+    // An unrelated owner session after the archive is not the lock holder, so it cannot take the workers.
+    const sibling = await newSession(app, fmHome);
+    await say(app, sibling, "a sibling cannot take over");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${successor}`);
+    assert.equal(workerRecord(fmHome, "restart-archive").main, id);
+    await say(app, successor, "supervise the archived home");
+    await assertAdopted(app, fmHome, id, successor, branch, worker);
+});
+
+test("a restart keeps an unarchived main and an earlier session out of the archive handoff", { timeout: 90_000 }, async () => {
+    const { app, dataDir, fmHome, id } = await handoffMain();
+    const worker = await spawnWorker(fmHome, id, "restart-unarchived", worktree("restart-unarchived"));
+    await idle(app, worker);
+    const earlier = await newSession(app, fmHome);
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    await app.close();
+    const restarted = await open(dataDir, true, true);
+    apps.push(restarted);
+    await say(restarted, earlier, "a session from before the archive cannot claim");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+    assert.equal(workerRecord(fmHome, "restart-unarchived").main, id);
+    await restarted.commands.updateSession(id, owner(restarted), { archived: false });
+    await restarted.close();
+    const again = await open(dataDir, true, true);
+    apps.push(again);
+    const later = await newSession(again, fmHome);
+    await say(again, later, "the old main is back");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+    assert.equal(workerRecord(fmHome, "restart-unarchived").main, id);
+});
+
 test("a single-child Pocket host is not sent a batch from a server-local home", { timeout: 75_000 }, async () => {
     const { app, fmHome, id, fixture } = await handoffMain();
     let probes = 0;

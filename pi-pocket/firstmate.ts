@@ -15,6 +15,7 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Type } from "typebox";
@@ -392,16 +393,76 @@ type RunnerHandoff = Handoff & {
 const pocketId = (id: number) => id as unknown as ConversationId;
 const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
+/** What the drop-in saw of owner-made roots and archives, in Pocket's data folder, so a restart keeps it. */
+const HANDOFF_OBSERVATIONS = "firstmate-handoff-observations.json";
+const OBSERVATIONS_KEPT = 1024;
+type Observations = { order: number; roots: Record<string, { person: string; order: number }>; archives: Record<string, number> };
+
+function loadObservations(path: string | undefined): Observations {
+    const empty: Observations = { order: 0, roots: {}, archives: {} };
+    if (path === undefined) return empty;
+    let saved: Partial<Observations>;
+    try {
+        saved = JSON.parse(readFileSync(path, "utf8")) as Partial<Observations>;
+    } catch {
+        return empty;
+    }
+    const order = Number.isSafeInteger(saved.order) && saved.order! > 0 ? saved.order! : 0;
+    const valid = (value: unknown) => Number.isSafeInteger(value) && (value as number) > 0 && (value as number) <= order;
+    const roots: Observations["roots"] = {};
+    const archives: Observations["archives"] = {};
+    for (const [id, root] of Object.entries(saved.roots ?? {})) {
+        if (validPocketId(Number(id)) && typeof root?.person === "string" && valid(root.order)) roots[id] = { person: root.person, order: root.order };
+    }
+    for (const [id, at] of Object.entries(saved.archives ?? {})) {
+        if (validPocketId(Number(id)) && valid(at)) archives[id] = at;
+    }
+    return { order, roots, archives };
+}
+
+/** A map that reports each change, including a claim that consumes a root, so the change is saved. */
+class SavedMap<K, V> extends Map<K, V> {
+    #changed: (() => void) | undefined;
+    constructor(entries: [K, V][], changed: () => void) {
+        // Map's constructor adds through set, before this class's fields exist.
+        super();
+        for (const [key, value] of entries) super.set(key, value);
+        this.#changed = changed;
+    }
+    override set(key: K, value: V): this {
+        super.set(key, value);
+        this.#changed?.();
+        return this;
+    }
+    override delete(key: K): boolean {
+        const had = super.delete(key);
+        if (had) this.#changed?.();
+        return had;
+    }
+}
+
 /** Pocket events, not a title, a copied prompt, or the proximity of a fork and an archive, authorize a handoff. */
 function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
-    const roots = new Map<number, { person: string; order: number }>();
-    const archives = new Map<number, number>();
+    // The events arrive once. An archive before a restart must still let the next owner root claim after it.
+    const path = typeof host.dataDir === "string" ? join(host.dataDir, HANDOFF_OBSERVATIONS) : undefined;
+    const saved = loadObservations(path);
+    const save = () => {
+        if (path === undefined) return;
+        const newest = <V>(map: Map<number, V>, orderOf: (value: V) => number) =>
+            Object.fromEntries([...map].sort(([, a], [, b]) => orderOf(b) - orderOf(a)).slice(0, OBSERVATIONS_KEPT));
+        const snapshot: Observations = { order, roots: newest(roots, (root) => root.order), archives: newest(archives, (at) => at) };
+        void changeRecord(path, () => writeJson(path, snapshot)).catch((error: unknown) => {
+            host.notice?.("warning", `Firstmate could not save what it saw of a session archive, so a restart may lose it: ${(error as Error).message}`);
+        });
+    };
+    const roots = new SavedMap(Object.entries(saved.roots).map(([id, root]) => [Number(id), root]), save);
+    const archives = new SavedMap(Object.entries(saved.archives).map(([id, at]) => [Number(id), at]), save);
     const replacements = new Map<number, Replacement>();
     const inputs = new Map<string, OwnerInput>();
     const inputWaiters = new Map<number, () => void>();
     const onArchive = new Set<(id: number) => void>();
     const onReplace = new Set<(event: Replacement) => Promise<void>>();
-    let order = 0;
+    let order = saved.order;
     let supportsUndo = false;
     if (typeof host.on === "function") {
         const stops = [
@@ -425,6 +486,15 @@ function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
                 inputWaiters.get(conversationId)?.();
             }),
         ];
+        try {
+            // A removed session's id is never shown again. Pocket before 0.30.0 has no such event.
+            stops.push(host.on("session.removed", ({ conversationId }) => {
+                roots.delete(conversationId);
+                archives.delete(conversationId);
+            }));
+        } catch {
+            // The record keeps only the newest entries, so it stays bounded without the event.
+        }
         try {
             // Pocket rejects unknown events. Stay compatible with declarations and servers from before Undo handoff.
             const subscribe = host.on as unknown as (name: "session.replaced", listener: (event: Replacement) => unknown) => () => void;
@@ -2967,7 +3037,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined, hand
         bySession.set(record.session, record);
     }
 
-    async function localRecords(home: string, main: number): Promise<WorkerRecord[]> {
+    async function localRecords(home: string, main?: number): Promise<WorkerRecord[]> {
         const dir = join(bridgeDir(home), "workers");
         const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
             if (error.code !== "ENOENT") throw error;
@@ -2977,7 +3047,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined, hand
         for (const name of names) {
             if (!name.endsWith(".json") || !validTask(name.slice(0, -5))) continue;
             const record = await readJson<WorkerRecord>(join(dir, name));
-            if (record?.home === home && record.main === main && record.task === name.slice(0, -5) &&
+            if (record?.home === home && (main === undefined || record.main === main) && record.task === name.slice(0, -5) &&
                 record.runnerGeneration === undefined && validPocketId(record.session)) records.push(record);
         }
         return records;
@@ -3783,6 +3853,21 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
     const { adopt } = handoffs;
     type LocalHandoff = Handoff & { dataDir: string; recordsReady?: true };
 
+    /**
+     * The newest archived main whose supervision branch or workers this home still records, when `to` may claim it.
+     * The ordinary session start can take a stale lock after a restart before any handoff ran, so the lock alone
+     * does not say whose workers wait to move.
+     */
+    const archivedPredecessor = async (home: string, to: number, person: string | undefined) => {
+        if (adopt === undefined || person === undefined || !handoffs.roots.has(to) || handoffs.archives.size === 0) return undefined;
+        const mains = new Set((await workers.localRecords(home)).filter((worker) => worker.retired !== true && worker.archived !== true)
+            .map((worker) => worker.main));
+        const record = await branchRecord(home);
+        if (record !== undefined) mains.add(record.main);
+        return [...mains].filter((main) => main !== to && handoffs.archiveClaim(main, to, person))
+            .sort((a, b) => handoffs.archives.get(b)! - handoffs.archives.get(a)!)[0];
+    };
+
     const transfer = (home: string, requested: number, input?: OwnerInput) => changeRecord(handoffLane(home), async () => {
         const { dataDir } = host;
         if (typeof dataDir !== "string") return;
@@ -3792,12 +3877,14 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         let pending = await readJson<LocalHandoff>(journal);
         if (pending === undefined && await localHandoffPending(home)) throw new Error("invalid local handoff record");
         if (pending !== undefined && pending.dataDir !== dataDir) throw new Error("the saved handoff belongs to a different Pocket server");
-        const from = pending?.from ?? prior.id;
+        const held = pending === undefined && prior.id === requested && prior.pid === SERVER_PID;
+        const from = pending?.from ?? (held ? await archivedPredecessor(home, requested, input?.person) : undefined) ?? prior.id;
         const to = pending?.to ?? requested;
         if (from === to || (prior.id !== from && prior.id !== to) || (requested !== from && requested !== to)) return;
         const archiveAuthorized = () => adopt !== undefined && requested === to && input !== undefined && handoffs.archiveClaim(from, to, input.person);
         const undo = () => handoffs.replacement(from, to);
-        if (pending === undefined && (prior.pid !== SERVER_PID || (undo() === undefined && !archiveAuthorized()))) return;
+        // An archive claim also takes a lock whose server stopped: the archive was saved, so a restart keeps it.
+        if (pending === undefined && !archiveAuthorized() && (prior.pid !== SERVER_PID || undo() === undefined)) return;
         const person = pending?.person ?? undo()?.by ?? input?.person;
         if (person === undefined || host.roleOf?.(person) !== "owner") return;
         const record = pending?.recordsReady ? undefined : await branchRecord(home);
@@ -3849,8 +3936,9 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             if (!handoffs.supportsUndo && adopt === undefined) return undefined;
             const prior = await localPocketLock(home);
             if (prior?.id === to && prior.pid === SERVER_PID) homes.set(to, home);
-            const input = adopt !== undefined && handoffs.roots.has(to) && prior !== undefined && handoffs.archives.has(prior.id) ?
-                await handoffs.ownerInput(api, context) : undefined;
+            const claimable = adopt !== undefined && handoffs.roots.has(to) && prior !== undefined && (handoffs.archives.has(prior.id) ||
+                (prior.id === to && prior.pid === SERVER_PID && await archivedPredecessor(home, to, host.requesterOf?.(api.conversationId)) !== undefined));
+            const input = claimable ? await handoffs.ownerInput(api, context) : undefined;
             const ready = await transfer(home, to, input).catch((error) => { report(error, to); });
             return ready?.to === to ? ready.from : undefined;
         },
