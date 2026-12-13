@@ -539,6 +539,36 @@ function runnerOwner(installation: string, conversation: string, binding: Runner
     return [RUNNER_OWNER_VERSION, installation, binding.homeId, conversation, binding.generation].join("\t");
 }
 
+// An unsupported helper cannot check for a fence left by a newer invocation.
+// Try the same runner claim mutex without reclaiming locks. Contention keeps the journal.
+const RUNNER_UNPREPARED_PROBE = `
+set -eu
+umask 077
+home=$1
+state="$home/state"
+[ "$(pwd -P)" = "$home" ]
+for dir in "$home/bin" "$state"; do [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1; done
+for lib in fm-wake-lib.sh fm-session-lock-lib.sh; do
+    [ -f "$home/bin/$lib" ] && [ ! -L "$home/bin/$lib" ] || exit 1
+done
+unset FM_LOCK_OWNER_SCOPE
+export FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_STATE_OVERRIDE="$state"
+. "$home/bin/fm-wake-lib.sh"
+. "$home/bin/fm-session-lock-lib.sh"
+mutex="$state/.lock.acquire"
+deadline=$((SECONDS + 2))
+while [ -e "$mutex" ] || [ -L "$mutex" ] || ! fm_lock_try_create "$mutex"; do
+    [ "$SECONDS" -lt "$deadline" ] || exit 1
+    sleep 0.1
+done
+trap 'fm_lock_release "$mutex"' EXIT
+trap 'exit 1' HUP INT TERM
+[ "$(fm_pocket_runner_lock_record "$state")" = "$2" ] && [ -x "$state/.lock" ] || exit 1
+fence="$state/.lock/runner-handoff"
+[ ! -e "$fence" ] && [ ! -L "$fence" ] || exit 1
+printf 'unprepared\\n'
+`;
+
 /** A direct owner input can claim or hand off a home. Later turns can only resume the exact settled claim. */
 function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, handoffs: SessionHandoffs, web?: PocketSurface) {
     const path = typeof host.dataDir === "string" ? join(host.dataDir, "firstmate-runner-owners.json") : undefined;
@@ -1106,9 +1136,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 }
                 await writeJson(path, index);
             });
-            // A legacy helper cannot create a fence. Still check for one left by a newer helper before clearing the journal.
-            const noRunnerFence = async () => (await ops.info("state/.lock/runner-handoff",
-                withAbortSignal(AbortSignal.timeout(HOME_PROBE_MS), context), false)) === undefined;
+            const noRunnerFence = async () => {
+                const result = await ops.exec(["bash", "-c", RUNNER_UNPREPARED_PROBE, "firstmate-runner-fence-check", home, previous],
+                    { BASH_ENV: "" }, context);
+                return result.code === 0 && result.stdout === "unprepared\n" && result.stderr === "";
+            };
             const cancel = async (reason: string) => {
                 // Never allow a retry to submit the old batch after the runner releases its fence.
                 await update(async (index, current) => {

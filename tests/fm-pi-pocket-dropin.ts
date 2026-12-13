@@ -3139,8 +3139,10 @@ read -r -t 25 unused || true`, "fixture-lock", fmHome], { stdio: ["pipe", "pipe"
     }
 });
 
-for (const unarchive of [false, true]) {
-    test(`a legacy runner clears an interrupted preparation ${unarchive ? "after unarchive" : "while archived"}`,
+for (const scenario of ["archived", "unarchived", "preparing"] as const) {
+    const title = scenario === "preparing" ? "a legacy runner keeps the journal during a live preparation" :
+        `a legacy runner clears an interrupted preparation ${scenario === "unarchived" ? "after unarchive" : "while archived"}`;
+    test(title,
         { skip: !runnerCapable, timeout: 75_000 }, async (t) => {
             const fmHome = await home({ runner: true });
             optIn(fmHome);
@@ -3177,7 +3179,42 @@ exec bash ${JSON.stringify(current)} "$@"
             writeFileSync(index, JSON.stringify(saved));
             let adoptions = 0;
             fixture.aroundAdoption = (call) => { adoptions += 1; return call(); };
-            if (unarchive) {
+            if (scenario === "preparing") {
+                const fence = join(fixtureLock(fmHome), "runner-handoff");
+                const entered = join(fmHome, "stub", "prepare-entered");
+                const release = join(fmHome, "stub", "prepare-release");
+                writeFileSync(join(fmHome, "pi-pocket", "runner-worker.mjs"), `
+import { existsSync, writeFileSync } from "node:fs";
+if (process.argv[2] !== "worker-rebind-check") process.exit(2);
+writeFileSync(${JSON.stringify(entered)}, "");
+while (!existsSync(${JSON.stringify(release)})) await new Promise((resolve) => setTimeout(resolve, 20));
+process.stdout.write("[]\\n");
+`);
+                const [version, installation, homeId, , generation] = original.trimEnd().split("\t");
+                // The newer helper is already running, as if the server lost its reply before an on-disk downgrade.
+                const prepare = new Promise<{ error: Error | null; stdout: string }>((resolve) => {
+                    execFile("bash", [current, version, "rebind-prepare", fmHome, installation, homeId, String(to), generation, original.trimEnd()],
+                        { cwd: fmHome, timeout: 15_000, env: { HOME: fmHome, PATH: process.env.PATH } }, (error, stdout) => resolve({ error, stdout }));
+                });
+                try {
+                    await until(() => existsSync(entered), "the current helper to enter preparation under the mutex");
+                    assert.ok(existsSync(join(fmHome, "state", ".lock.acquire", "pid")) && !existsSync(fence));
+                    await say(app, to, "retry preparation on the older helper before the earlier call finishes");
+                    assert.deepEqual(readJsonFile(index).sessions[from].handoff, saved.sessions[from].handoff,
+                        "a missing fence is not proof while a prepare still holds the claim mutex");
+                } finally {
+                    writeFileSync(release, "");
+                    await prepare;
+                }
+                const result = await prepare;
+                assert.ifError(result.error);
+                assert.equal(result.stdout, "[]\n");
+                assert.ok(existsSync(fence), "the outstanding prepare published its fence");
+                copyFileSync(current, helper);
+                await app.commands.updateSession(from, owner(app), { archived: false });
+                assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/);
+                assert.ok(!existsSync(fence), "the restored helper reconciled the journal and fence");
+            } else if (scenario === "unarchived") {
                 await app.commands.updateSession(from, owner(app), { archived: false });
                 assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/,
                     "cancelling an unsupported preparation makes the old owner visible on the same turn");
@@ -3190,7 +3227,7 @@ exec bash ${JSON.stringify(current)} "$@"
                 assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/,
                     "the old owner still works after unarchive");
             }
-            assert.deepEqual(lines(trace), [unarchive ? "rebind-cancel" : "rebind-prepare"]);
+            assert.deepEqual(lines(trace), [scenario === "unarchived" ? "rebind-cancel" : "rebind-prepare"]);
             assert.equal(adoptions, 0, "the old helper did not prepare any adoption");
             assert.equal(readJsonFile(index).sessions[from].handoff, undefined);
             assert.equal(fixtureOwner(fmHome), original, "clearing the handoff preserves the settled runner owner");
