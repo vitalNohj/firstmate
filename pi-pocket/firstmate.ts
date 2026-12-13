@@ -450,22 +450,17 @@ function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
     const path = typeof host.dataDir === "string" ? join(host.dataDir, HANDOFF_OBSERVATIONS) : undefined;
     const saved = loadObservations(path);
     // Save before the event handler returns: Pocket does not send an event again after a restart.
-    // An archive stays only while Pocket keeps that session archived, so Pocket's own sessions bound the record.
-    // A root claims only an archive older than itself, so a root older than every archive can never claim.
+    // An archive stays while Pocket keeps that session archived. A root stays until a handoff or runner admission
+    // uses it. Both leave when Pocket removes the session, so Pocket's own sessions bound the record.
     const save = () => {
         if (path === undefined) return;
-        const oldest = Math.min(...archives.values());
-        const snapshot: Observations = {
-            order,
-            roots: Object.fromEntries([...roots].filter(([, root]) => root.order > oldest)),
-            archives: Object.fromEntries(archives),
-        };
+        const snapshot: Observations = { order, roots: Object.fromEntries(roots), archives: Object.fromEntries(archives) };
         const staged = `${path}.tmp-${SERVER_PID}-${randomUUID()}`;
         try {
             writeFileSync(staged, `${JSON.stringify(snapshot)}\n`, { mode: 0o600 });
             renameSync(staged, path);
         } catch (error) {
-            rmSync(staged, { force: true });
+            try { rmSync(staged, { force: true }); } catch { /* The warning below matters more than a stray staged file. */ }
             host.notice?.("warning", `Firstmate could not save what it saw of a session archive, so a restart may lose it: ${(error as Error).message}`);
         }
     };
