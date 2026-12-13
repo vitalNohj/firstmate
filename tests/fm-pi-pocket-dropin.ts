@@ -3391,7 +3391,7 @@ gate() {
     rm -f -- "$stub/$1-release" "$stub/$1-entered"
 }
 case "$2" in
-  rebind-prepare)
+  rebind-prepare-undo)
     if [ -e "$stub/hold-prepare" ]; then
       rm -f -- "$stub/hold-prepare"
       out=$(bash ${JSON.stringify(current)} "$@") && code=0 || code=$?
@@ -3473,6 +3473,12 @@ exec bash ${JSON.stringify(current)} "$@"
     await app.commands.updateSession(to, owner(app), { archived: false });
     assert.match(await runnerToolCall(app, to, "status"), /^Runner monitoring:/);
     assert.ok(await monitorTask(app, to));
+
+    // A drop-in older than the Undo commit prepares a plain fence, and its rebind still publishes.
+    const later = String(to + 1000);
+    assert.equal(callRunnerOwner(fmHome, "rebind-prepare", [installation, homeId, later, generation], successor).stdout, "[]\n");
+    assert.equal(callRunnerOwner(fmHome, "rebind", [installation, homeId, later, generation], successor).stdout, "rebound\n");
+    assert.equal(fixtureOwner(fmHome), moved.replace("\tTO\t", `\t${later}\t`));
 });
 
 test("a runner keeps its generation, worker and owner index across Undo and archive handoffs", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {

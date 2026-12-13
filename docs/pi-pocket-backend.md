@@ -87,6 +87,7 @@ On Pi Pocket versions that support Undo on a runner, send the replacement's draf
 If you archive the replacement while the runner handoff is still pending, unarchive it and send a message there to resume.
 Firstmate commits the Undo before the runner can move the lock, and Firstmate records each archive in the same order.
 An archive before that commit keeps the previous conversation in charge of the runner; after it, the next message in either conversation finishes the move.
+A runner checkout older than this commit step asks for an update before the move commits, so an archive still keeps the previous conversation in charge.
 A lost link, elapsed time, server restart, or removal of the opt-in does not clear the lock.
 The add-on never falls back to server files, even if two computers use the same path.
 

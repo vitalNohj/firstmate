@@ -1182,9 +1182,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             if (pending.preparing === "archive" && !authorized()) return cancel("the archive no longer authorizes this handoff.");
             const undo = pending.preparing !== "archive" && pending.adoption === undefined;
             const undoArchived = (handoff: RunnerHandoff) => archive.get(id) ?? handoff.destinationArchive?.value;
-            const undoEligible = (handoff: RunnerHandoff) => {
+            // Under the record lock, the saved archive state is ordered with the commit; a cached archive still defers.
+            const undoEligible = (handoff: RunnerHandoff, saved = false) => {
                 const requester = host.requesterOf?.(pocketId(id));
-                return undoArchived(handoff) !== true && host.roleOf?.(person) === "owner" && (requester === undefined || requester === person);
+                const archived = saved ? archive.get(id) === true || handoff.destinationArchive?.value === true : undoArchived(handoff) === true;
+                return !archived && host.roleOf?.(person) === "owner" && (requester === undefined || requester === person);
             };
             // Undo already moved the Pocket links. Keep that proof, but release the uncommitted runner fence.
             const deferUndo = async (handoff: RunnerHandoff) => {
@@ -1203,7 +1205,8 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 if (deferred !== undefined) return deferred;
             }
             // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
-            const check = await call("rebind-prepare");
+            // An Undo fence publishes only after its commit, so a helper without that protocol refuses here, uncommitted.
+            const check = await call(undo ? "rebind-prepare-undo" : "rebind-prepare");
             if (runnerOperationUnsupported(check)) {
                 // Keep Undo proof across a server restart, and keep any batch that might have a Pocket receipt.
                 if (pending.preparing === "archive" && await noRunnerFence()) await finish();
@@ -1251,7 +1254,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     const handoff = current.handoff;
                     if (handoff === undefined) throw new Error("runner handoff disappeared");
                     if (handoff.committed === true) return undefined;
-                    if (!undoEligible(handoff)) return handoff;
+                    if (!undoEligible(handoff, true)) return handoff;
                     current.handoff = { ...handoff, committed: true };
                     await writeJson(path, index);
                     return undefined;
@@ -1261,13 +1264,13 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     if (deferred !== undefined) return deferred;
                 }
             }
-            // The runner publishes only a committed fence and never releases one. An older helper cannot hold an
-            // in-flight Undo rebind to that decision; a Pocket adoption receipt is already the archive handoff's commit.
-            const committed = await call("rebind-commit");
-            if (runnerOperationUnsupported(committed)) {
-                if (undo) return refused(RUNNER_UPDATE_REQUIRED.detail);
-            } else if (committed.code !== 0 || committed.stdout !== "committed\n") {
-                return refused(committed.stdout.trim() || "runner lock did not verify.");
+            if (undo) {
+                // The runner publishes an Undo fence only once committed, and never releases a committed one.
+                // A Pocket adoption receipt is already the archive handoff's commit.
+                const committed = await call("rebind-commit");
+                if (committed.code !== 0 || committed.stdout !== "committed\n") {
+                    return refused(runnerOperationUnsupported(committed) ? RUNNER_UPDATE_REQUIRED.detail : committed.stdout.trim() || "runner lock did not verify.");
+                }
             }
             const ran = await call("rebind");
             if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
