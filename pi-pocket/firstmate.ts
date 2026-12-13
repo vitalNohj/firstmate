@@ -1170,8 +1170,8 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
             const check = await call("rebind-prepare");
             if (runnerOperationUnsupported(check)) {
-                // A prepared adoption may have a Pocket receipt even if there is no runner fence.
-                if (pending.preparing !== undefined && await noRunnerFence()) await finish();
+                // Keep Undo proof across a server restart, and keep any batch that might have a Pocket receipt.
+                if (pending.preparing === "archive" && await noRunnerFence()) await finish();
                 return refused(RUNNER_UPDATE_REQUIRED.detail);
             }
             const snapshot: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
@@ -1200,13 +1200,13 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 return current.handoff;
             });
             if (ready === undefined) {
-                if (pending.adoption !== undefined && (adopt === undefined || await adopt(pending, false) !== undefined)) {
+                if (pending.adoption !== undefined && (adopt === undefined || await adopt.move(pending, () => false) !== undefined)) {
                     return refused("the runner worker set does not match the saved adoption. Keep the handoff pending.");
                 }
                 return cancel("the archive or the saved worker set did not verify.");
             }
             // A committed Pocket adoption is the authority even if the reply, archive event, or server process is lost.
-            const addresses = ready.adoption === undefined ? new Map<number, string>() : await adopt?.(ready, authorized());
+            const addresses = ready.adoption === undefined ? new Map<number, string>() : await adopt?.move(ready, authorized);
             if (addresses === undefined && adopt === undefined) return refused("Pi Pocket cannot verify the pending adoption.");
             if (addresses === undefined) return cancel("Pocket did not authorize the adoption.");
             const ran = await call("rebind");
@@ -1305,17 +1305,18 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     const authorized = () => archive.get(id) !== true && host.roleOf?.(input.person) === "owner" &&
                         host.requesterOf?.(api.conversationId) === input.person && (takeover === undefined ? archived && archive.get(Number(ownerId)) === true : takeover === generation);
                     if (!authorized()) return reply(`This runner home belongs to conversation ${ownerId}. Archive it or send exactly: take over ${generation}`);
-                    if (takeover === undefined && adopt !== undefined) {
-                        const canMove = () => authorized() && handoffs.archiveClaim(Number(ownerId), id, input.person);
-                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, "archive", context) ??
-                            reply("Open a new top-level conversation and send a message there to claim the archived lock.");
+                    const canMove = () => authorized() && (adopt === undefined || handoffs.archiveClaim(Number(ownerId), id, input.person));
+                    if (takeover === undefined && !canMove()) return reply("Open a new top-level conversation and send a message there to claim the archived lock.");
+                    if (takeover === undefined && await adopt?.supports(Number(ownerId), id)) {
+                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, "archive", context);
                     }
+                    const mayRelease = takeover === undefined ? canMove : authorized;
                     const switched = await changeRecord(`${path}:handoff:${ownerId}`, async () => {
                         let started = false;
                         try {
-                            const refused = await closeBranchForHandoff(ownerId, record, installation, authorized, ops, helperPath, context);
+                            const refused = await closeBranchForHandoff(ownerId, record, installation, mayRelease, ops, helperPath, context);
                             if (refused !== undefined) return { refused };
-                            if (!authorized()) return { refused: "Owner authority changed. No handoff occurred." };
+                            if (!mayRelease()) return { refused: "Owner authority changed. No handoff occurred." };
                             const result = await invoke(record);
                             started = result.status === "started";
                             return { result };
@@ -3612,7 +3613,7 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
 type Adoptable = { session: number; address?: string };
 type AdoptedChild = { session: ConversationId; address: string };
 type AdoptionTarget = { session: ConversationId; address?: never } | { address: string; session?: never };
-type AdoptionRequest = { from: ConversationId; workers: AdoptionTarget[]; replayOnly?: true };
+type AdoptionRequest = { from: ConversationId } & ({ workers: AdoptionTarget[]; replayOnly?: true } | { workers?: never; replayOnly: true });
 
 function adoptable(value: unknown): value is Adoptable {
     if (value === null || typeof value !== "object") return false;
@@ -3634,14 +3635,31 @@ function adoptArchived(host: Partial<Host>) {
         adopt?: (source: ConversationId, request: AdoptionRequest, key: string) => Promise<AdoptedChild[] | null>;
     }) | undefined;
     if (typeof linked?.adopt !== "function") return undefined;
-    return async ({ from, to, adoption }: Handoff, authorized: boolean) => {
+    const call = linked.adopt.bind(linked);
+    let batchVerified = false;
+    const supports = async (from: number, to: number): Promise<boolean> => {
+        if (batchVerified) return true;
+        // Batch hosts support a read-only receipt lookup without worker selectors. The single-child API requires one.
+        try {
+            const receipt = await call(pocketId(to), { from: pocketId(from), replayOnly: true }, `firstmate-adopt-probe-${randomUUID()}`);
+            if (receipt !== null) throw new Error("Pocket returned an unexpected receipt for a new adoption key.");
+        } catch (error) {
+            if ((error as { status?: unknown } | null)?.status === 400) return false;
+            throw error;
+        }
+        batchVerified = true;
+        return true;
+    };
+    const move = async ({ from, to, adoption }: Handoff, authorize: () => boolean) => {
         if (adoption === undefined) throw new Error("no adoption is pending");
+        if (!await supports(from, to)) throw new Error("Pi Pocket cannot verify the pending batch adoption.");
+        const authorized = authorize();
         const { children, key } = adoption;
         const request = { from: pocketId(from), workers: children.map(({ session }) => ({ session: pocketId(session) })) };
-        const replay = () => linked.adopt!(pocketId(to), { ...request, replayOnly: true }, key);
+        const replay = () => call(pocketId(to), { ...request, replayOnly: true }, key);
         let receipt: AdoptedChild[] | null;
         try {
-            receipt = authorized ? await linked.adopt!(pocketId(to), request, key) : await replay();
+            receipt = authorized ? await call(pocketId(to), request, key) : await replay();
         } catch (error) {
             // A definite Pocket refusal can clear an uncommitted intent. Keep it on an ambiguous
             // failure so the same destination can recover the receipt after a lost reply.
@@ -3657,6 +3675,7 @@ function adoptArchived(host: Partial<Host>) {
         })) throw new Error("Pocket's adoption receipt named a different set of sessions or addresses.");
         return addresses;
     };
+    return { supports, move };
 }
 
 /** Hold the regular claim mutex before asking Pocket to authorize an archive handoff. */
@@ -3721,7 +3740,7 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         let addresses: ReadonlyMap<number, string> | undefined;
         const authorize = async () => {
             if (pending === undefined) {
-                if (undo() === undefined && !archiveAuthorized()) return false;
+                if (undo() === undefined && (!archiveAuthorized() || !await adopt?.supports(from, to) || !archiveAuthorized())) return false;
                 const children: Adoptable[] = candidates.filter((worker) => worker.retired !== true && worker.archived !== true)
                     .map(({ session, address }) => ({ session, address }));
                 if (record?.main === from && validPocketId(record.branch)) children.push({ session: record.branch, address: record.address });
@@ -3730,7 +3749,7 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             }
             if (pending.recordsReady || pending.adoption === undefined) return true;
             if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
-            addresses = await adopt(pending, input?.person === person && archiveAuthorized());
+            addresses = await adopt.move(pending, () => input?.person === person && archiveAuthorized());
             if (addresses !== undefined) return true;
             await rm(journal);
             pending = undefined;
