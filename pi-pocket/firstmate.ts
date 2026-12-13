@@ -3798,7 +3798,7 @@ function adoptArchived(host: Partial<Host>) {
         batchVerified = true;
         return true;
     };
-    const move = async ({ from, to, adoption }: Handoff, authorize: () => boolean) => {
+    const move = async ({ from, to, adoption }: Handoff, authorize: () => boolean, refused?: (error: unknown) => void) => {
         if (adoption === undefined) throw new Error("no adoption is pending");
         if (!await supports(from, to)) throw new Error("Pi Pocket cannot verify the pending batch adoption.");
         const authorized = authorize();
@@ -3813,6 +3813,7 @@ function adoptArchived(host: Partial<Host>) {
             // failure so the same destination can recover the receipt after a lost reply.
             const status = (error as { status?: unknown } | null)?.status;
             if (!authorized || typeof status !== "number" || status < 400 || status >= 500) throw error;
+            refused?.(error);
             receipt = await replay();
         }
         if (receipt === null) return undefined;
@@ -3825,6 +3826,9 @@ function adoptArchived(host: Partial<Host>) {
     };
     return { supports, move };
 }
+
+/** Pocket's batch adoption refusal while the previous lead is not archived. */
+const POCKET_NOT_ARCHIVED = "Archive the previous lead before adopting its workers.";
 
 /** Hold the regular claim mutex before asking Pocket to authorize an archive handoff. */
 async function moveLocalLock(home: string, prior: { pid: string; id: number }, to: number, authorize: () => Promise<boolean>): Promise<boolean> {
@@ -3969,11 +3973,15 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             }
             if (pending.recordsReady || pending.adoption === undefined) return true;
             if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
-            let asked = false;
+            // Only Pocket's answer that the old main is still active waits for its archive. Another refusal can clear.
+            let active = false;
             const epoch = missedEpoch;
-            addresses = await adopt.move(pending, () => (asked = input?.person === person && archiveAuthorized()));
+            addresses = await adopt.move(pending, () => input?.person === person && archiveAuthorized(), (error) => {
+                active = (error as { status?: unknown; message?: unknown } | null)?.status === 409 &&
+                    (error as { message?: unknown }).message === POCKET_NOT_ARCHIVED;
+            });
             if (addresses !== undefined) return true;
-            if (asked && !savedClaim() && epoch === missedEpoch) refusedMissed.add(`${String(from)}:${String(to)}`);
+            if (active && !savedClaim() && epoch === missedEpoch) refusedMissed.add(`${String(from)}:${String(to)}`);
             await rm(journal);
             pending = undefined;
             return false;
@@ -4013,8 +4021,8 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
                 (held && await archivedPredecessor(home, to, host.requesterOf?.(api.conversationId))
                     .catch((error) => { report(error, to); }) !== undefined));
             // Read the history only while a recorded main still waits for a Pocket answer.
-            const lead = !saved && held && await missedPredecessor(home, to) !== undefined &&
-                await ownLead(home, api, context).catch((error) => { report(error, to); return false; });
+            const waiting = !saved && held && await missedPredecessor(home, to).catch((error) => { report(error, to); }) !== undefined;
+            const lead = waiting && await ownLead(home, api, context).catch((error) => { report(error, to); return false; });
             const input = saved || lead ? await handoffs.ownerInput(api, context) : undefined;
             // Each refusal rules out one recorded main, so a few stale ones cannot hide the archived one.
             for (let attempt = 0; ; attempt += 1) {
