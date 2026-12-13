@@ -3094,6 +3094,107 @@ test("a new owner session that already reclaimed the stale lock still adopts the
     await assertAdopted(app, fmHome, id, successor, branch, worker);
 });
 
+/** The session start reclaims a dead server's lock by itself, before any handoff moved the workers. */
+function reclaimLock(fmHome: string, id: number) {
+    writeFileSync(join(fmHome, "state", ".lock"), `${String(spawnSync("bash", ["-c", "exit 0"]).pid)}\n`);
+    const reclaimed = spawnSync("bash", [join(fmHome, "bin", "fm-lock.sh")], {
+        cwd: fmHome, encoding: "utf8", timeout: 5000,
+        env: { HOME: fmHome, PATH: process.env.PATH, FM_HOME: fmHome,
+            FM_PI_POCKET_SERVER_PID: String(process.pid), FM_PI_POCKET_CONVERSATION: String(id) },
+    });
+    assert.equal(reclaimed.status, 0, reclaimed.stderr);
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+}
+
+/**
+ * An older drop-in was loaded when the owner made the new session and archived the old main, then Pocket restarted:
+ * the saved observations name neither. The new session's start already reclaimed the dead server's lock.
+ */
+async function missedArchive(archive: boolean) {
+    const main = await handoffMain();
+    const { app, dataDir, fmHome, id } = main;
+    const worker = await spawnWorker(fmHome, id, "restart-archive", worktree("missed-archive"));
+    await idle(app, worker);
+    const successor = await newSession(app, fmHome);
+    await idle(app, id);
+    const fork = (await app.commands.fork(id, owner(app), {})).id;
+    if (archive) await app.commands.updateSession(id, owner(app), { archived: true });
+    await app.close();
+    writeFileSync(join(dataDir, "firstmate-handoff-observations.json"), `${JSON.stringify({ roots: {}, archives: {} })}\n`);
+    writeFileSync(join(fmHome, "state", ".lock"), `${String(spawnSync("bash", ["-c", "exit 0"]).pid)}\n`);
+    const restarted = await open(dataDir, true, true);
+    apps.push(restarted);
+    return { ...main, app: restarted, worker, successor, fork };
+}
+
+const unmoved = (app: App, fmHome: string, id: number, holder: number, branch: number, worker: number) => {
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${holder}`);
+    assert.equal(workerRecord(fmHome, "restart-archive").main, id);
+    assert.equal(app.sessionMeta(worker)?.linkedFrom?.id, id);
+    assert.equal(app.sessionMeta(branch)?.linkedFrom?.id, id);
+    assert.ok(!existsSync(join(fmHome, "state", ".pocket-handoff.json")));
+};
+
+test("the lock holder adopts an archived main's workers when the drop-in missed the archive and its own creation", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, worker, successor, fixture } = await missedArchive(true);
+    reclaimLock(fmHome, successor);
+    // A stale record names a newer main, so it goes first. Pocket refuses it for a reason other than its archive.
+    const stale = Number(await newSession(app, fmHome));
+    const workers = join(fmHome, "state", "pocket-bridge", "workers");
+    writeFileSync(join(workers, "stale-main.json"), JSON.stringify({ ...workerRecord(fmHome, "restart-archive"), task: "stale-main", main: stale, session: 999_999 }));
+    const asked: number[] = [];
+    fixture.aroundAdoption = async (call, _to, request) => {
+        if (request.replayOnly === true) return call();
+        asked.push(request.from);
+        if (request.from === stale) throw Object.assign(new Error("The owner must have started both leads."), { status: 403 });
+        return call();
+    };
+    await say(app, successor, "supervise the archived home");
+    await assertAdopted(app, fmHome, id, successor, branch, worker);
+    assert.deepEqual(asked, [stale, id], "the refused stale main does not hide the archived one in the same message");
+});
+
+test("a missed-archive takeover waits until Pocket says the old main is archived", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, worker, successor, fixture } = await missedArchive(false);
+    reclaimLock(fmHome, successor);
+    let refused = 0;
+    fixture.aroundAdoption = async (call) => {
+        try {
+            return await call();
+        } catch (error) {
+            refused += 1;
+            throw error;
+        }
+    };
+    await say(app, successor, "the old main is still active");
+    await say(app, successor, "still active");
+    unmoved(app, fmHome, id, successor, branch, worker);
+    assert.equal(refused, 1, "a refused main is not asked again until it is archived");
+    delete fixture.aroundAdoption;
+    // Meanwhile the lock holder started its own supervision session, so only the workers wait to move.
+    const own = readJsonFile(join(fmHome, "state", ".pocket-branch"));
+    assert.equal(own.main, successor);
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    await say(app, successor, "now take over");
+    await until(() => workerRecord(fmHome, "restart-archive").main === successor, "the worker to move", LONG);
+    assert.equal(app.sessionMeta(worker)?.linkedFrom?.id, successor);
+    assert.deepEqual(readJsonFile(join(fmHome, "state", ".pocket-branch")), own, "the holder keeps its own supervision session");
+    await until(() => !existsSync(join(fmHome, "state", ".pocket-handoff.json")), "the handoff to finish", LONG);
+    await bridgeUp(fmHome, successor);
+    const delivered = await bridgeCall(fmHome, successor, ["send", "--session", String(worker), "--text", "continue under the new main"]);
+    assert.equal(delivered.code, 0, `${delivered.out}${delivered.err}`);
+});
+
+test("a fork or a linked session that holds the lock cannot adopt a missed archive", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, worker, fork } = await missedArchive(true);
+    reclaimLock(fmHome, fork);
+    await say(app, fork, "a fork cannot take over");
+    unmoved(app, fmHome, id, fork, branch, worker);
+    reclaimLock(fmHome, worker);
+    await say(app, worker, "a linked worker cannot take over");
+    unmoved(app, fmHome, id, worker, branch, worker);
+});
+
 test("an archived main's watcher waits after a restart until a successor takes the lock", { timeout: 90_000 }, async () => {
     const { app, fmHome, id } = await archiveAndRestart();
     await until(async () => (await watchTask(app, id))?.state.checkpoint !== undefined, "the recovered watcher", LONG);
