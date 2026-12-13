@@ -45,7 +45,9 @@ Send another owner message there if a notice says the handoff did not complete.
 Deleting a session does not authorize handoff.
 
 The drop-in must observe the Pi Pocket events that authorize a new handoff.
-It cannot infer a handoff from a title, copied history, or an archive that it missed while offline or reloading.
+It cannot infer a handoff from a title or copied history.
+If it missed the archive or the new session's creation, for example under an older drop-in, the conversation that already holds the lock on this server can still adopt the workers.
+It must be a top-level session with its own history, and the owner must send a message there; Pi Pocket then refuses the move unless the old owner is archived.
 Without the new Pi Pocket capabilities, a server-local conversation keeps the existing lock rules and a runner home uses its [legacy handoff](#runner-recovery-and-compatibility).
 A different live owner still makes a new conversation read-only.
 
