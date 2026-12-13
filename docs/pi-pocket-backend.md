@@ -28,6 +28,27 @@ A spawn from anywhere else, or while the drop-in's bridge is not running, refuse
 
 Secondmates are not supported: Pi Pocket can start top-level sessions, but Firstmate has not implemented their isolated home, lock, parent-channel, and lifecycle integration.
 
+## Changing the owning conversation
+
+With Pi Pocket support for Undo replacement and batch linked-session adoption, **Undo** in the owning conversation moves supervision to the replacement fork.
+Firstmate only accepts a replacement that Pi Pocket identifies as an Undo by the owner of the home.
+It keeps the supervision session, worker sessions, task records, and worktree leases.
+An ordinary fork never takes the lock.
+
+To hand off without Undo, archive the owning conversation, then open a new top-level session in the same Firstmate home and send a message as the owner.
+The archive makes the old lock eligible for handoff, but does not free it for another harness or remove any worker.
+The new session takes the lock and adopts the recorded workers and supervision session as one group.
+A session that existed before the archive, a linked child, and an automatic turn cannot use this handoff.
+If you unarchive the old owner before Pi Pocket accepts the group, it keeps the lock and the linked sessions.
+After Pi Pocket accepts the group, an interrupted handoff can finish in the destination conversation without moving the links again.
+Send another owner message there if a notice says the handoff did not complete.
+Deleting a session does not authorize handoff.
+
+The drop-in must observe the Pi Pocket events that authorize a new handoff.
+It cannot infer a handoff from a title, copied history, or an archive that it missed while offline or reloading.
+Without the new Pi Pocket capabilities, a server-local conversation keeps the existing lock rules and a runner home uses its [legacy handoff](#runner-recovery-and-compatibility).
+A different live owner still makes a new conversation read-only.
+
 ## Runner home pilot
 
 Install the drop-in on the Pi Pocket server, not on the linked computer.
@@ -45,9 +66,9 @@ node -e 'require("node:fs").writeFileSync("config/pi-pocket-home-id", require("n
 ```
 
 Open a new top-level Pi Pocket session on the runner in the home folder and send a message as the owner.
-Only a direct owner turn in a known top-level session can claim the home.
-Forks, linked children, worktrees, and secondmate homes cannot claim it.
-A session opened before the add-on saw its creation can detect the home but needs a new top-level session to claim it.
+Only a direct owner turn in a known top-level session can make the initial claim.
+Forks, linked children, worktrees, and secondmate homes cannot make the initial claim.
+If the drop-in did not observe a session's creation, open a new top-level session for the initial claim.
 
 The add-on uses the session's runner environment to take the existing `state/.lock` slot on that computer.
 A native Firstmate or another Pi Pocket conversation cannot take the same slot while it is held.
@@ -61,17 +82,18 @@ It does not start a native watcher, write a native heartbeat, or run GitHub or R
 No work is monitored while the runner is offline or asleep.
 It checks again after the runner reconnects, without a new message and without rerunning startup.
 After the server restarts or the extension reloads, the same conversation verifies its settled binding and resumes monitoring on its next turn, including a turn started by a worker report.
-A new claim or handoff still requires a direct owner message.
+A new claim or plain archive handoff still requires a direct owner message.
+On Pi Pocket versions that support Undo on a runner, send the replacement's draft or a new message in that conversation to finish the handoff and resume the monitor.
+If you archive the replacement while the runner handoff is still pending, unarchive it and send a message there to resume.
 A lost link, elapsed time, server restart, or removal of the opt-in does not clear the lock.
 The add-on never falls back to server files, even if two computers use the same path.
 
-To hand off, archive the owning conversation and send a message in a new top-level session on the same runner home.
-An archive that the add-on observed clears the old generation on that next eligible turn, not at archive or reconnect time.
-Unarchive before the next turn keeps the old owner.
-After a server restart or extension reload, the add-on cannot confirm earlier archive events with the current public Pi Pocket API.
-For an active or unconfirmed owner, the refusal gives an exact `take over <generation>` message.
-Send that message yourself in the new session to take over that specific lock.
-Deletion alone does not authorize a handoff.
+### Runner recovery and compatibility
+
+Use [Changing the owning conversation](#changing-the-owning-conversation) for a handoff that keeps the supervisor, workers and runner generation.
+With an older Pi Pocket server, the runner's legacy archive handoff requires verified worker cleanup and starts a new generation on the next eligible owner turn.
+For an active or unconfirmed runner owner, the refusal gives an exact `take over <generation>` message.
+Send that message yourself in the new session to take over that specific lock after worker cleanup.
 
 If startup was interrupted and the helper cannot confirm that it stopped, the lock remains held even after archive or takeover.
 For that case only, verify on the runner that startup and its children have stopped, then run `bash pi-pocket/runner-owner.sh pi-pocket-runner-v1 recover <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid>` from the canonical home directory.
@@ -122,7 +144,8 @@ In Pi Pocket's extension settings for Firstmate, the owner must enable **May giv
 A runner worker gets read-write access to its own `data/<id>/`, `state/<id>.inbox/`, and `state/<id>.status`, and read-only access to `.agents/skills/` in the runner home.
 The whole `state/` directory is not granted, and server-side workers do not need these grants.
 Worker cleanup follows [Teardown](#teardown), with no retirement-only fallback on a runner.
-An unverified cleanup or an active lifecycle command prevents handoff to a new main session.
+An unconfirmed worker start or an active lifecycle command prevents adoption by a new main session.
+Existing workers do not need to stop for adoption.
 
 ## Pocket Calm
 

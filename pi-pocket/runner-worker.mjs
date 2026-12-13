@@ -231,8 +231,34 @@ function save(record) {
   write(recordPath(task), record);
 }
 
+// Retain the settled generation and every start intent. An unsettled start is not safe to adopt.
+function rebind(from, to, writeRecords) {
+  if (!/^[1-9][0-9]*$/.test(from) || !/^[1-9][0-9]*$/.test(to) || from === to) refuse('invalid worker handoff');
+  const entries = [];
+  if (directory(intents)) {
+    if (!directory(bridge) || !directory(records)) refuse('worker start has no binding');
+    for (const name of readdirSync(intents)) {
+      const task = name.slice(0, -5);
+      if (!name.endsWith('.json') || !validTask(task)) refuse('unknown runner start record');
+      const intent = json(intentPath(task));
+      const record = json(recordPath(task));
+      if (intent === null || record === null || record.task !== task || record.key !== intent.key || record.home !== home ||
+          record.runnerGeneration !== generation || ![Number(from), Number(to)].includes(record.main) ||
+          !Number.isSafeInteger(record.session) || record.session < 1 || typeof record.address !== 'string' || !record.address) refuse('worker start has no matching binding');
+      entries.push(record);
+    }
+  }
+  if (writeRecords) {
+    for (const record of entries) if (record.main !== Number(to)) write(recordPath(record.task), { ...record, main: Number(to) });
+  } else {
+    print(entries.filter((record) => record.archived !== true && record.retired !== true).map(({ session, address }) => ({ session, address })));
+  }
+}
+
 try {
   switch (op) {
+    case 'worker-rebind-check': rebind(main, args[0], false); break;
+    case 'worker-rebind': rebind(main, args[0], true); break;
     case 'worker-authorize': authorize(); break;
     case 'worker-run': run(); break;
     case 'worker-next': next(); break;

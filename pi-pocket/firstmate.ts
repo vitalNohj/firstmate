@@ -108,6 +108,9 @@ const BRANCH_TOOLS = new Set(["read", "bash", REPORT_TOOL, ...CONTEXT_TOOLS]);
 const BRANCH_INTRO =
     "This is the Firstmate supervision session for this home. The Firstmate drop-in sends it each routine fleet wake the main Firstmate session hands over. Nothing to do until the first wake: reply only with \"ready\". You may use read, bash, fm_branch_report, and the context tools compress, decompress, search_context, acp_status, and acp_cache, which only manage this session's own context.";
 /** State files the drop-in owns, under the home's state directory (operational-home-layout). */
+const HANDOFF_RECEIPT = ".pocket-handoff";
+const LOCAL_HANDOFF = ".pocket-handoff.json";
+const handoffLane = (home: string) => join(stateOf(home), LOCAL_HANDOFF);
 const BRANCH_RECORD = ".pocket-branch";
 const BRANCH_TURN = ".pocket-branch-turn";
 const BRANCH_PROCESSING = ".pocket-branch-processing";
@@ -375,6 +378,100 @@ function homeNotice(check: HomeCheck): string | undefined {
     return undefined;
 }
 
+type Replacement = { from: number; to: number; by: string };
+type OwnerInput = { person: string; text: string };
+type ArchiveAdoption = { key: string; children: Adoptable[] };
+type Handoff = { from: number; to: number; person: string; adoption?: ArchiveAdoption };
+type RunnerHandoff = Handoff & { preparing?: "archive" | "undo"; cancelling?: true; destinationArchive?: { value: true; observer: string } };
+const pocketId = (id: number) => id as unknown as ConversationId;
+const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
+
+/** Pocket events, not a title, a copied prompt, or the proximity of a fork and an archive, authorize a handoff. */
+function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
+    const roots = new Map<number, { person: string; order: number }>();
+    const archives = new Map<number, number>();
+    const replacements = new Map<number, Replacement>();
+    const inputs = new Map<string, OwnerInput>();
+    const inputWaiters = new Map<number, () => void>();
+    const onArchive = new Set<(id: number) => void>();
+    const onReplace = new Set<(event: Replacement) => Promise<void>>();
+    let order = 0;
+    let supportsUndo = false;
+    if (typeof host.on === "function") {
+        const stops = [
+            host.on("session.created", ({ conversationId, createdBy, forkedFrom, linkedFrom }) => {
+                if (createdBy !== undefined && forkedFrom === undefined && linkedFrom === undefined && host.roleOf?.(createdBy) === "owner") {
+                    roots.set(conversationId, { person: createdBy, order: ++order });
+                }
+            }),
+            host.on("session.archived", ({ conversationId, archived }) => {
+                if (archived) {
+                    archives.set(conversationId, ++order);
+                    for (const listener of onArchive) listener(conversationId);
+                } else {
+                    archives.delete(conversationId);
+                }
+            }),
+            host.on("message.sent", ({ conversationId, by, submissionId, text, via }) => {
+                if (via !== undefined || host.roleOf?.(by) !== "owner") return;
+                inputs.set(`${conversationId}:${submissionId}`, { person: by, text });
+                if (inputs.size > 256) inputs.delete(inputs.keys().next().value!);
+                inputWaiters.get(conversationId)?.();
+            }),
+        ];
+        try {
+            // Pocket rejects unknown events. Stay compatible with declarations and servers from before Undo handoff.
+            const subscribe = host.on as unknown as (name: "session.replaced", listener: (event: Replacement) => unknown) => () => void;
+            stops.push(subscribe("session.replaced", ({ from, to, by }) => {
+                if (validPocketId(from) && validPocketId(to) && from !== to && host.roleOf?.(by) === "owner") {
+                    const event = { from, to, by };
+                    replacements.set(from, event);
+                    return Promise.all([...onReplace].map((listener) => listener(event)));
+                }
+            }));
+            supportsUndo = true;
+        } catch {
+            // Older Pocket: the existing lock and runner handoff rules still apply.
+        }
+        for (const stop of stops) web?.onDispose?.(stop);
+    }
+
+    const ownerInput = async (api: Pick<HookApi, "conversationId" | "snapshot">, context: Context): Promise<OwnerInput | undefined> => {
+        const id = Number(api.conversationId);
+        const requester = host.requesterOf?.(api.conversationId);
+        if (requester === undefined || host.roleOf?.(requester) !== "owner") return undefined;
+        const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
+        if (run === undefined || run.inputs.length === 0) return undefined;
+        const find = () => {
+            const input = inputs.get(`${id}:${run.inputs.at(-1)}`);
+            return input?.person === requester ? input : undefined;
+        };
+        if (find() !== undefined) return find();
+        // Pocket emits message.sent after it commits the submission. Let it catch up, but never infer authorship.
+        await new Promise<void>((resolve) => {
+            inputWaiters.set(id, () => { if (find() !== undefined) resolve(); });
+            setTimeout(resolve, 500).unref();
+        });
+        inputWaiters.delete(id);
+        return find();
+    };
+    const replacement = (from: number, to: number) => {
+        const event = replacements.get(from);
+        const requester = host.requesterOf?.(pocketId(to));
+        return event?.to === to && !archives.has(to) && host.roleOf?.(event.by) === "owner" &&
+            (requester === undefined || requester === event.by) ? event : undefined;
+    };
+    const archiveClaim = (from: number, to: number, person: string) => {
+        const archived = archives.get(from);
+        const root = roots.get(to);
+        return archived !== undefined && !replacements.has(from) && !archives.has(to) && root?.person === person &&
+            root.order > archived && host.roleOf?.(person) === "owner" && host.requesterOf?.(pocketId(to)) === person;
+    };
+    return { supportsUndo, roots, archives, replacements, onArchive, onReplace, ownerInput, replacement, archiveClaim, adopt: adoptArchived(host) };
+}
+
+type SessionHandoffs = ReturnType<typeof observeHandoffs>;
+
 type RunnerBinding = {
     person: string;
     home: string;
@@ -382,6 +479,7 @@ type RunnerBinding = {
     generation: string;
     archived?: { value: boolean; observer: string };
     retiring?: boolean;
+    handoff?: RunnerHandoff;
     branch?: RunnerBranch;
 };
 type RunnerBranch = {
@@ -397,7 +495,6 @@ type RunnerBranch = {
     turn?: { token: string; rows: string[]; tasks: string[]; unscoped: boolean; start: number; reported: boolean };
 };
 type RunnerIndex = { installation: string; sessions: Record<string, RunnerBinding> };
-type RunnerInput = { person: string; text: string };
 type RunnerClaim = Pick<RunnerBinding, "person" | "home" | "homeId" | "generation"> & { installation: string };
 type RunnerPreview = { notice: string; digest?: string; claim?: RunnerClaim };
 type RunnerDelivery = { token: string; attempt: number; requestId: string; retryAt: number };
@@ -442,23 +539,51 @@ function runnerOwner(installation: string, conversation: string, binding: Runner
     return [RUNNER_OWNER_VERSION, installation, binding.homeId, conversation, binding.generation].join("\t");
 }
 
+// An unsupported helper cannot check for a fence left by a newer invocation.
+// Try the same runner claim mutex without reclaiming locks. Contention keeps the journal.
+const RUNNER_UNPREPARED_PROBE = `
+set -eu
+umask 077
+home=$1
+state="$home/state"
+[ "$(pwd -P)" = "$home" ]
+for dir in "$home/bin" "$state"; do [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1; done
+for lib in fm-wake-lib.sh fm-session-lock-lib.sh; do
+    [ -f "$home/bin/$lib" ] && [ ! -L "$home/bin/$lib" ] || exit 1
+done
+unset FM_LOCK_OWNER_SCOPE
+export FM_HOME="$home" FM_ROOT_OVERRIDE="$home" FM_STATE_OVERRIDE="$state"
+. "$home/bin/fm-wake-lib.sh"
+. "$home/bin/fm-session-lock-lib.sh"
+mutex="$state/.lock.acquire"
+deadline=$((SECONDS + 2))
+while [ -e "$mutex" ] || [ -L "$mutex" ] || ! fm_lock_try_create "$mutex"; do
+    [ "$SECONDS" -lt "$deadline" ] || exit 1
+    sleep 0.1
+done
+trap 'fm_lock_release "$mutex"' EXIT
+trap 'exit 1' HUP INT TERM
+[ "$(fm_pocket_runner_lock_record "$state")" = "$2" ] && [ -x "$state/.lock" ] || exit 1
+fence="$state/.lock/runner-handoff"
+[ ! -e "$fence" ] && [ ! -L "$fence" ] || exit 1
+printf 'unprepared\\n'
+`;
+
 /** A direct owner input can claim or hand off a home. Later turns can only resume the exact settled claim. */
-function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, web?: PocketSurface) {
+function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervision: ReturnType<typeof createSupervision>, workers: Workers, handoffs: SessionHandoffs, web?: PocketSurface) {
     const path = typeof host.dataDir === "string" ? join(host.dataDir, "firstmate-runner-owners.json") : undefined;
     if (path === undefined || host.on === undefined) return undefined;
     const observer = randomUUID();
-    const roots = new Map<number, string>();
-    const inputs = new Map<string, RunnerInput>();
     const archive = new Map<number, boolean>();
     const attended = new Map<number, RunnerClaim>();
     const retiring = new Set<number>();
     const boundIds = new Set<number>();
     const health = new Map<number, RunnerHealth>();
     const resumeUpdateNotice = new Set<number>();
-    const inputWaiters = new Map<number, () => void>();
     const branches = new Map<number, number>();
     const requestFor = requests(host);
     const branchNotices = new Map<number, string>();
+    const { adopt } = handoffs;
 
     const load = async (): Promise<RunnerIndex> => {
         const file = await lstat(path).catch((error: NodeJS.ErrnoException) => {
@@ -471,53 +596,19 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             typeof index.sessions !== "object" || Array.isArray(index.sessions)) throw new Error("invalid runner owner index");
         return index;
     };
-    const stops = [
-        host.on("session.created", ({ conversationId, createdBy, forkedFrom, linkedFrom }) => {
-            if (createdBy !== undefined && forkedFrom === undefined && linkedFrom === undefined && host.roleOf?.(createdBy) === "owner") {
-                roots.set(conversationId, createdBy);
-            }
-        }),
-        host.on("session.archived", ({ conversationId, archived }) => {
-            archive.set(conversationId, archived);
-            if (archived) attended.delete(conversationId);
-            return changeRecord(path, async () => {
-                const index = await load();
-                const binding = index.sessions[conversationId];
-                if (binding === undefined) return;
-                binding.archived = { value: archived, observer };
-                await writeJson(path, index);
-            });
-        }),
-        host.on("message.sent", ({ conversationId, by, submissionId, text, via }) => {
-            if (via !== undefined || host.roleOf?.(by) !== "owner") return;
-            inputs.set(`${conversationId}:${submissionId}`, { person: by, text });
-            if (inputs.size > 256) inputs.delete(inputs.keys().next().value!);
-            inputWaiters.get(conversationId)?.();
-        }),
-    ];
-    for (const stop of stops) web?.onDispose?.(stop);
-
-    const ownerInput = async (api: Pick<HookApi, "conversationId" | "snapshot">, context: Context): Promise<RunnerInput | undefined> => {
-        const id = Number(api.conversationId);
-        const requester = host.requesterOf?.(api.conversationId);
-        if (requester === undefined || host.roleOf?.(requester) !== "owner") return undefined;
-        const run = (await api.snapshot(LiveDoc, api.conversationId, context))?.run;
-        if (run === undefined || run.inputs.length === 0) return undefined;
-        const find = () => {
-            const input = inputs.get(`${id}:${run.inputs.at(-1)}`);
-            return input?.person === requester ? input : undefined;
-        };
-        if (find() !== undefined) return find();
-        // Pocket emits message.sent after it commits the submission. Let that
-        // event catch up with this hook, but never infer authorship if absent.
-        await new Promise<void>((resolve) => {
-            const wake = () => { if (find() !== undefined) resolve(); };
-            inputWaiters.set(id, wake);
-            setTimeout(resolve, 500).unref();
+    web?.onDispose?.(host.on("session.archived", ({ conversationId, archived }) => {
+        archive.set(conversationId, archived);
+        if (archived) attended.delete(conversationId);
+        return changeRecord(path, async () => {
+            const index = await load();
+            const binding = index.sessions[conversationId];
+            if (binding !== undefined) binding.archived = { value: archived, observer };
+            // The destination of a pending Undo has no binding of its own yet.
+            const pending = Object.values(index.sessions).find((entry) => entry.handoff?.to === conversationId)?.handoff;
+            if (pending !== undefined) pending.destinationArchive = archived ? { value: true, observer } : undefined;
+            if (binding !== undefined || pending !== undefined) await writeJson(path, index);
         });
-        inputWaiters.delete(id);
-        return find();
-    };
+    }));
 
     const lookup = async (id: ConversationId): Promise<RunnerClaim | undefined> => {
         const index = await load();
@@ -526,6 +617,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         boundIds.add(Number(id));
         if (binding.retiring === true) retiring.add(Number(id));
         if (binding.archived?.value === true && !archive.has(Number(id))) archive.set(Number(id), true);
+        if (binding.handoff !== undefined) return undefined;
         const { home, homeId, generation, person } = binding;
         if (typeof home !== "string" || typeof person !== "string" || !HOME_ID.test(homeId) || !HOME_ID.test(generation)) {
             throw new Error("invalid runner binding");
@@ -546,7 +638,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     const changeBranch = (main: ConversationId, claim: RunnerClaim, update: (previous: RunnerBranch | undefined) => RunnerBranch | undefined) => changeRecord(path, async () => {
         const index = await load();
         const binding = index.sessions[Number(main)];
-        if (binding?.generation !== claim.generation || binding.retiring === true || index.installation !== claim.installation) throw new Error("runner branch binding changed");
+        if (binding?.generation !== claim.generation || binding.retiring === true || binding.handoff !== undefined || index.installation !== claim.installation) throw new Error("runner branch binding changed");
         const next = update(binding.branch);
         if (next === undefined) delete binding.branch;
         else binding.branch = next;
@@ -690,7 +782,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         });
     };
     const enterPosture = async (api: ToolExecutionApi & EnvSource, claim: RunnerClaim, args: string[], context: Context) => {
-        const input = await ownerInput(api, context);
+        const input = await handoffs.ownerInput(api, context);
         if (input === undefined || automaticInput(input.text)) return say("Posture unchanged: use an owner message in this conversation.", true);
         const key = "x.firstmate.runner-posture-enter";
         const entered = await api.memo<RunnerCommandRun>(key, context) ?? await (async () => {
@@ -715,7 +807,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         if (result.kind !== "ran" || !resultOk(result)) return undefined;
         const mode = result.stdout.trim();
         if (mode === "attended" || mode === "foreign") return undefined;
-        const input = await ownerInput(api, context);
+        const input = await handoffs.ownerInput(api, context);
         const body = input === undefined || automaticInput(input.text) ? undefined : inputBody(input.text);
         if (body !== undefined && (mode === "catchup" || (mode === "away" && !/^\/afk(?:\s|$)/.test(body)) || (mode === "quiet" && /^\/quiet\s+off\s*$/.test(body)))) {
             const returned = await returnPosture(api, claim, "begin", context);
@@ -1011,12 +1103,177 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         return undefined;
     };
 
+    const rebind = async (from: number, id: number, checked: Extract<HomeCheck, { kind: "preview" }>, helper: string,
+        person: string, authorized: () => boolean, mode: "undo" | "archive" | "resume", context: Context): Promise<RunnerPreview | undefined> => {
+        const { home, homeId, ops } = checked;
+        return changeRecord(`${path}:handoff:${from}`, async () => {
+            const { installation, sessions } = await load();
+            const old = sessions[from];
+            if (old?.person !== person || old.home !== home || old.homeId !== homeId || !HOME_ID.test(old.generation) ||
+                host.roleOf?.(person) !== "owner") return undefined;
+            const other = sessions[id];
+            if (other !== undefined && (other.person !== person || other.home !== home || other.homeId !== homeId || other.branch !== undefined)) return undefined;
+            const previous = runnerOwner(installation, String(from), old);
+            const call = (op: string) => ops.exec(["bash", helper, RUNNER_OWNER_VERSION, op, home, installation, homeId,
+                String(id), old.generation, previous], {}, context);
+            const refused = (why: string): RunnerPreview => ({ notice: `Firstmate runner handoff did not complete: ${why}` });
+            const scope = { from, to: id, person };
+            const matches = (pending: RunnerHandoff) => pending.from === from && pending.to === id && pending.person === person;
+            const update = <T>(change: (index: RunnerIndex, current: RunnerBinding) => Promise<T>) => changeRecord(path, async () => {
+                const index = await load();
+                const current = index.sessions[from];
+                if (current === undefined || runnerOwner(index.installation, String(from), current) !== previous ||
+                    (current.handoff !== undefined && !matches(current.handoff))) throw new Error("runner predecessor changed");
+                return change(index, current);
+            });
+            const finish = (addresses?: ReadonlyMap<number, string>) => update(async (index, current) => {
+                if (current.handoff === undefined) throw new Error("runner handoff disappeared");
+                const observed = archive.get(id);
+                const archived = observed === undefined ? current.handoff.destinationArchive : observed ? { value: true, observer } : undefined;
+                delete current.handoff;
+                if (addresses !== undefined) {
+                    const { archived: _archive, retiring: _retiring, ...binding } = current;
+                    if (archived !== undefined && !archive.has(id)) archive.set(id, true);
+                    const branchAddress = binding.branch?.session === undefined ? undefined : addresses.get(binding.branch.session);
+                    if (binding.branch !== undefined && branchAddress !== undefined) binding.branch = { ...binding.branch, address: branchAddress };
+                    index.sessions[id] = { ...binding, archived };
+                    delete index.sessions[from];
+                }
+                await writeJson(path, index);
+            });
+            const noRunnerFence = async () => {
+                const result = await ops.exec(["bash", "-c", RUNNER_UNPREPARED_PROBE, "firstmate-runner-fence-check", home, previous],
+                    { BASH_ENV: "" }, context);
+                return result.code === 0 && result.stdout === "unprepared\n" && result.stderr === "";
+            };
+            const releaseRunnerFence = async () => {
+                const result = await call("rebind-cancel");
+                return (result.code === 0 && result.stdout === "cancelled\n") ||
+                    (runnerOperationUnsupported(result) && await noRunnerFence());
+            };
+            const cancel = async (reason: string) => {
+                // Never allow a retry to submit the old batch after the runner releases its fence.
+                await update(async (index, current) => {
+                    if (current.handoff?.cancelling === true) return;
+                    current.handoff = { ...scope, cancelling: true };
+                    await writeJson(path, index);
+                });
+                if (!(await releaseRunnerFence())) return refused("the runner could not release the pending preparation.");
+                await finish();
+                return refused(reason);
+            };
+            const pending = old.handoff ?? await update(async (index, current) => {
+                if (mode === "resume" || !authorized() || (mode === "archive" && adopt === undefined)) return undefined;
+                if (current.handoff !== undefined) throw new Error("runner handoff changed");
+                current.handoff = { ...scope, preparing: mode };
+                await writeJson(path, index);
+                return current.handoff;
+            });
+            if (pending === undefined) return undefined;
+            if (!matches(pending)) return refused("a different handoff is pending.");
+            attended.delete(from);
+            if (pending.cancelling === true) return cancel("the pending handoff was cancelled. Send a new owner message to try again.");
+            if (pending.preparing === "archive" && !authorized()) return cancel("the archive no longer authorizes this handoff.");
+            const undo = pending.preparing !== "archive" && pending.adoption === undefined;
+            const deferUndo = async () => {
+                if (!undo) return undefined;
+                const archived = archive.get(id) ?? pending.destinationArchive?.value;
+                const requester = host.requesterOf?.(pocketId(id));
+                if (archived !== true && host.roleOf?.(person) === "owner" && (requester === undefined || requester === person)) return undefined;
+                // Undo already moved the Pocket links. Keep that proof, but release any uncommitted runner fence.
+                if (await releaseRunnerFence()) return refused(archived === true ? "Unarchive the Undo replacement to continue." : "The Undo replacement is not available to its owner.");
+                // The runner may have published its exact new owner before a lost reply. Only repair that committed move.
+                if ((await readOwner(ops, context)).body === `${runnerOwner(installation, String(id), old)}\n`) return undefined;
+                return refused("the runner could not release the pending Undo preparation.");
+            };
+            const deferred = await deferUndo();
+            if (deferred !== undefined) return deferred;
+            // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
+            const check = await call("rebind-prepare");
+            if (runnerOperationUnsupported(check)) {
+                // Keep Undo proof across a server restart, and keep any batch that might have a Pocket receipt.
+                if (pending.preparing === "archive" && await noRunnerFence()) await finish();
+                return refused(RUNNER_UPDATE_REQUIRED.detail);
+            }
+            const snapshot: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
+            if (!Array.isArray(snapshot) || !snapshot.every(adoptable)) {
+                const reason = check.stdout.trim() || "runner lock or worker records did not verify.";
+                return pending.preparing === "archive" ? cancel(reason) : refused(reason);
+            }
+            const ready = await update(async (index, current) => {
+                const archive = pending.preparing === "archive" || pending.adoption !== undefined;
+                if (pending.preparing === "archive" && !authorized()) return undefined;
+                const children: Adoptable[] = snapshot;
+                const branch = current.branch;
+                if (archive && branch !== undefined && !branch.closed) {
+                    if (branch.session === undefined) return undefined;
+                    children.push({ session: branch.session, address: branch.address });
+                }
+                if (pending.adoption !== undefined) {
+                    const expected = pending.adoption.children;
+                    const observed = new Map(children.map(({ session, address }) => [session, address]));
+                    return observed.size === children.length && children.length === expected.length && expected.every(({ session, address }) =>
+                        observed.has(session) && (address === undefined || observed.get(session) === address)) ? pending : undefined;
+                }
+                if (pending.preparing !== "archive") return current.handoff;
+                current.handoff = { ...scope, adoption: newAdoption(children) };
+                await writeJson(path, index);
+                return current.handoff;
+            });
+            if (ready === undefined) {
+                if (pending.adoption !== undefined && (adopt === undefined || await adopt.move(pending, () => false) !== undefined)) {
+                    return refused("the runner worker set does not match the saved adoption. Keep the handoff pending.");
+                }
+                return cancel("the archive or the saved worker set did not verify.");
+            }
+            // A committed Pocket adoption is the authority even if the reply, archive event, or server process is lost.
+            const addresses = ready.adoption === undefined ? new Map<number, string>() : await adopt?.move(ready, authorized);
+            if (addresses === undefined && adopt === undefined) return refused("Pi Pocket cannot verify the pending adoption.");
+            if (addresses === undefined) return cancel("Pocket did not authorize the adoption.");
+            const deferredBeforePublish = await deferUndo();
+            if (deferredBeforePublish !== undefined) return deferredBeforePublish;
+            const ran = await call("rebind");
+            if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
+            await workers.moveRunnerProjection(from, id, home, old.generation);
+            await finish(addresses);
+            const claim = { installation, home, homeId, generation: old.generation, person };
+            if (archive.get(id) !== true && ownerEligible(pocketId(id), claim)) attended.set(id, claim);
+            boundIds.add(id);
+            handoffs.roots.delete(id);
+            return { claim, notice: `This conversation now supervises the Firstmate runner home at ${JSON.stringify(home)} and its existing workers.` };
+        });
+    };
+
     const admit = async (checked: Extract<HomeCheck, { kind: "preview" }>, api: HookApi, context: Context): Promise<RunnerPreview | undefined> => {
         const { home, homeId, ops } = checked;
         const id = Number(api.conversationId);
         const reply = (text: string): RunnerPreview => ({ notice: `Firstmate home at ${JSON.stringify(home)}. ${text} ${RUNNER_NO_SUPERVISION}` });
         try {
-            const input = await ownerInput(api, context);
+            const pending = Object.values((await load()).sessions).find((binding) => binding.home === home && binding.homeId === homeId && binding.handoff !== undefined)?.handoff;
+            if (pending !== undefined) {
+                if (id !== pending.to && id !== pending.from) return reply(`Complete the pending handoff in conversation ${pending.to}.`);
+                const requester = host.requesterOf?.(api.conversationId);
+                if (requester !== undefined && requester !== pending.person) return undefined;
+                const helper = await runnerHelper(checked, context);
+                if (helper === undefined) return undefined;
+                // Pocket's requester persists across automatic turns. Only a direct owner input can start adoption.
+                const canClaim = () => id === pending.to && handoffs.archiveClaim(pending.from, pending.to, pending.person);
+                const input = (pending.adoption !== undefined || pending.preparing === "archive") && canClaim() ?
+                    await handoffs.ownerInput(api, context) : undefined;
+                const moved = await rebind(pending.from, pending.to, checked, helper, pending.person,
+                    () => input?.person === pending.person && canClaim(), "resume", context);
+                return id === pending.to ? moved : undefined;
+            }
+            if (archive.get(id) === true) return undefined;
+            for (const event of handoffs.replacements.values()) {
+                if (event.to !== id || handoffs.replacement(event.from, id) === undefined) continue;
+                const helper = await runnerHelper(checked, context);
+                if (helper === undefined) return undefined;
+                const moved = await rebind(event.from, id, checked, helper, event.by,
+                    () => handoffs.replacement(event.from, id) !== undefined, "undo", context);
+                if (moved !== undefined) return moved;
+            }
+            const input = await handoffs.ownerInput(api, context);
             if (input === undefined || archive.get(id) === true) return undefined;
             const takeover = /^take over ([0-9a-f-]{36})$/i.exec(input.text.trim())?.[1]?.toLowerCase();
             if (takeover === undefined && attended.has(id)) return undefined;
@@ -1026,11 +1283,10 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const { installation, sessions } = await load();
                 let binding = sessions[id];
                 if (binding === undefined) {
-                    if (roots.get(id) !== input.person || archive.get(id) === true) return undefined;
+                    if (handoffs.roots.get(id)?.person !== input.person || archive.get(id) === true) return undefined;
                     binding = { person: input.person, home, homeId, generation: randomUUID() };
                     sessions[id] = binding;
                     await writeJson(path, { installation, sessions });
-                    roots.delete(id);
                     boundIds.add(id);
                 }
                 return binding.person === input.person && binding.home === home && binding.homeId === homeId &&
@@ -1072,12 +1328,18 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     const authorized = () => archive.get(id) !== true && host.roleOf?.(input.person) === "owner" &&
                         host.requesterOf?.(api.conversationId) === input.person && (takeover === undefined ? archived && archive.get(Number(ownerId)) === true : takeover === generation);
                     if (!authorized()) return reply(`This runner home belongs to conversation ${ownerId}. Archive it or send exactly: take over ${generation}`);
+                    const canMove = () => authorized() && (adopt === undefined || handoffs.archiveClaim(Number(ownerId), id, input.person));
+                    if (takeover === undefined && !canMove()) return reply("Open a new top-level conversation and send a message there to claim the archived lock.");
+                    if (takeover === undefined && await adopt?.supports(Number(ownerId), id)) {
+                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, "archive", context);
+                    }
+                    const mayRelease = takeover === undefined ? canMove : authorized;
                     const switched = await changeRecord(`${path}:handoff:${ownerId}`, async () => {
                         let started = false;
                         try {
-                            const refused = await closeBranchForHandoff(ownerId, record, installation, authorized, ops, helperPath, context);
+                            const refused = await closeBranchForHandoff(ownerId, record, installation, mayRelease, ops, helperPath, context);
                             if (refused !== undefined) return { refused };
-                            if (!authorized()) return { refused: "Owner authority changed. No handoff occurred." };
+                            if (!mayRelease()) return { refused: "Owner authority changed. No handoff occurred." };
                             const result = await invoke(record);
                             started = result.status === "started";
                             return { result };
@@ -1103,6 +1365,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 if (archive.get(id) === true || host.roleOf?.(input.person) !== "owner") return undefined;
                 const claim = { installation, home, homeId, generation: binding.generation, person: binding.person };
                 attended.set(id, claim);
+                handoffs.roots.delete(id);
                 const showDigest = takeover !== undefined || !health.has(id);
                 const backup = /^Saved dead legacy lock: (\.lock\.legacy-dead-[0-9]{8}T[0-9]{6}Z\.[a-f0-9-]{36})\n/.exec(digest)?.[1];
                 return { notice: `Firstmate home at ${JSON.stringify(home)}. This conversation owns the runner lock. Startup preview complete.${backup === undefined ? "" : ` Saved dead legacy lock as ${backup}.`}`,
@@ -1164,7 +1427,7 @@ async function isFile(path: string): Promise<boolean> {
     return (await stat(path).catch(() => undefined))?.isFile() === true;
 }
 
-type Ownership = "owned" | "other" | "missing";
+type Ownership = "owned" | "other" | "missing" | "handoff";
 
 function alive(pid: number): boolean {
     try {
@@ -1187,12 +1450,26 @@ function stateOf(home: string): string {
 /** Owned when the lock names this server and its sidecar this conversation, as fm_session_lock_owned_by_self decides. */
 async function ownership(home: string, conversationId: ConversationId): Promise<Ownership> {
     const state = stateOf(home);
+    if (await localHandoffPending(home)) return "handoff";
     const pid = Number(await firstLine(join(state, ".lock")));
     if (!Number.isInteger(pid) || pid <= 1 || !alive(pid)) return "missing";
     const session = await firstLine(join(state, ".lock-session"));
 
     return String(pid) === SERVER_PID && session === `${SESSION_PREFIX}${String(conversationId)}` ? "owned" : "other";
 }
+
+async function localPocketLock(home: string): Promise<{ pid: string; id: number } | undefined> {
+    const state = stateOf(home);
+    const pidPath = join(state, ".lock");
+    const sessionPath = join(state, ".lock-session");
+    const regular = (path: string) => lstat(path).then((info) => info.isFile(), () => false);
+    if (!(await regular(pidPath)) || !(await regular(sessionPath))) return undefined;
+    const [pid, key] = await Promise.all([firstLine(pidPath), firstLine(sessionPath)]);
+    const id = Number(key.slice(SESSION_PREFIX.length));
+    return /^[1-9][0-9]*$/.test(pid) && Number(pid) > 1 && validPocketId(id) && key === `${SESSION_PREFIX}${id}` ? { pid, id } : undefined;
+}
+
+const localHandoffPending = (home: string) => lstat(handoffLane(home)).then(() => true, (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
 
 // ---------------------------------------------------------------------------------------------------------------
 // Firstmate text
@@ -1326,11 +1603,13 @@ async function readJson<T>(path: string): Promise<T | undefined> {
 }
 
 /** Replace `path` whole, owner-only: a write that fails or is interrupted leaves the old record. */
-async function writeJson(path: string, value: unknown): Promise<void> {
+async function writeRecord(path: string, text: string): Promise<void> {
     const staged = `${path}.tmp-${SERVER_PID}-${randomUUID()}`;
-    await writeFile(staged, `${JSON.stringify(value)}\n`, { mode: 0o600 });
+    await writeFile(staged, text, { mode: 0o600 });
     await rename(staged, path);
 }
+
+const writeJson = (path: string, value: unknown) => writeRecord(path, `${JSON.stringify(value)}\n`);
 
 /** Serialize read-modify-write operations on one record, including across a drop-in reload. */
 const recordChanges = ((globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.pi-pocket.record-changes")] ??= new Map<string, Promise<void>>()) as Map<string, Promise<void>>;
@@ -1374,6 +1653,7 @@ const say = (text: string, isError = false) => ({ output: [{ type: "text" as con
 type BranchRecord = {
     main: number;
     branch: number;
+    address?: string;
     start: number;
     /**
      * Set while a start is under way, before Pi Pocket names the new session: every session in the home but main is
@@ -1638,7 +1918,7 @@ function createSupervision(host: Partial<Host>) {
         const path = join(stateOf(home), BRANCH_RECORD);
         await writeJson(path, { main: Number(main), branch: 0, start, starting: true } satisfies BranchRecord);
         try {
-            const { session } = await linked.start(
+            const { session, address } = await linked.start(
                 main,
                 {
                     title: BRANCH_TITLE,
@@ -1649,7 +1929,7 @@ function createSupervision(host: Partial<Host>) {
                 },
                 `firstmate-supervision-${hash(home)}-${String(start)}`,
             );
-            await writeJson(path, { main: Number(main), branch: Number(session), start } satisfies BranchRecord);
+            await writeJson(path, { main: Number(main), branch: Number(session), address, start } satisfies BranchRecord);
             latches.delete(home);
 
             return session;
@@ -1902,7 +2182,7 @@ type Supervision = ReturnType<typeof createSupervision>;
  * session-start digest, or a processing request for the branch's captain outcomes.
  */
 type Pending = { kind: "wake" | "digest" | "outcomes"; text: string; requestId: string; main?: boolean };
-type WatchInput = { home: string; boot: string };
+type WatchInput = { home: string; boot: string; pending?: Pending[] };
 type WatchState = {
     phase: "arm";
     /** The server process this checkpoint ran under; another one means a restart re-drove the task. */
@@ -2047,7 +2327,8 @@ function hash(text: string): string {
     return value.toString(16).padStart(8, "0");
 }
 
-function createWatchTask(host: Partial<Host>, supervision: Supervision, presented: boolean) {
+function createWatchTask(host: Partial<Host>, supervision: Supervision, presented: boolean, handoffs: SessionHandoffs,
+    handOver: (runtime: WatchRuntime, home: string, context: Context) => Promise<void>) {
     const heldBack = (id: ConversationId) =>
         typeof host.heldBack === "function" ? host.heldBack(id) : undefined;
     const whenLimitsChange = (listener: () => void) =>
@@ -2106,7 +2387,7 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
     return defineTask<WatchInput, WatchState, null>({
         name: WATCH_KIND,
         version: 1,
-        initial: (input) => ({ phase: "arm", boot: input.boot, seq: 0, failures: 0 }),
+        initial: (input) => ({ phase: "arm", boot: input.boot, seq: 0, failures: 0, pending: input.pending }),
         phases: {
             arm: async (task, runtime, context) => {
                 const { home } = task.input;
@@ -2126,7 +2407,28 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     return;
                 }
 
+                const archived = () => handoffs.supportsUndo && handoffs.archives.has(Number(id));
+                let owner = await ownership(home, id);
+                if (archived() || owner === "handoff") {
+                    await handOver(runtime, home, context);
+                    owner = await ownership(home, id);
+                    if (owner === "handoff" || (archived() && owner === "owned")) {
+                        await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                        return;
+                    }
+                    if (archived() || owner === "other") {
+                        await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+                        return;
+                    }
+                }
                 if (checkpoint.boot !== BOOT) {
+                    // A completed handoff still names its successor when the server PID is stale.
+                    // Do not let the predecessor's recovered watcher take the lock back.
+                    const recorded = await localPocketLock(home);
+                    if (recorded !== undefined && recorded.id !== Number(id)) {
+                        await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
+                        return;
+                    }
                     // A server restart re-drove the task: take the lock again as this conversation and give the model
                     // the digest, once per server process, before the watcher runs again.
                     // The digest queues ahead of any wake that was waiting, and is delivered like one, so a spend
@@ -2143,7 +2445,6 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     return;
                 }
 
-                const owner = await ownership(home, id);
                 if (owner === "other") {
                     await fail(task, runtime, context, "watcher: FAILED - Pi Pocket drop-in cannot keep the watcher because another firstmate session holds this home's lock; this conversation is read-only");
                     return;
@@ -2155,15 +2456,35 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                 // The supervision session exists while this session supervises: started once, reattached after a
                 // restart, and replaced only when the captain removed it.
                 // Neither may stop the watcher: without a branch every wake simply goes to main.
-                await supervision.ensure(runtime, context, home).catch(() => undefined);
+                await changeRecord(handoffLane(home), async () => {
+                    if (!archived() && await ownership(home, id) === "owned") await supervision.ensure(runtime, context, home);
+                }).catch(() => undefined);
                 await supervision.reconcile(home, checkpoint.pending ?? []).catch(() => undefined);
+                if (archived()) {
+                    await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                    return;
+                }
 
                 const arm = startArm(home, id, checkpoint.predecessor);
+                const halt = new AbortController();
                 const stop = () => void arm.retire();
+                let parked = false;
+                const onArchive = (session: number) => {
+                    if (!handoffs.supportsUndo || session !== Number(id)) return;
+                    parked = true;
+                    halt.abort();
+                    stop();
+                };
+                handoffs.onArchive.add(onArchive);
                 signal.addEventListener("abort", stop, { once: true });
                 try {
                     const ready = await arm.ready;
                     signal.throwIfAborted();
+                    if (parked) {
+                        await arm.closed;
+                        await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
+                        return;
+                    }
                     if (!ready) {
                         const retired = await arm.retire();
                         const output = retired ? `\n${classify(await arm.closed).message}` : "";
@@ -2196,7 +2517,6 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     // the next cycle, with its successor running, takes the queue up again under the same request ids.
                     // A wake goes to the supervision session first: one it handled is done, with main's processing
                     // request for any captain outcome in its place; one it cannot take goes to main the same way.
-                    const halt = new AbortController();
                     type Done = { delivered: string; then?: Pending };
                     let delivering: Promise<Done | { stopped: true }> | undefined;
                     const handle = async (first: Pending): Promise<Done> => {
@@ -2266,6 +2586,10 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
 
                     const closed = classify(ran);
                     signal.throwIfAborted();
+                    if (parked && !closed.actionable) {
+                        await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, next, context);
+                        return;
+                    }
                     if (closed.actionable) {
                         const seq = next.seq + 1;
                         const wake: Pending = { kind: "wake", text: closed.message, requestId: requestFor(id, `fm-wake-${String(runtime.taskId)}-${seq}`) };
@@ -2275,6 +2599,7 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                     }
                     await retry({ ...task, state: { ...task.state, checkpoint: next } }, runtime, context, deliveryFailure ?? closed.message, arm.pid, false);
                 } finally {
+                    handoffs.onArchive.delete(onArchive);
                     signal.removeEventListener("abort", stop);
                 }
             },
@@ -2319,12 +2644,15 @@ async function ensureWatch(
     watch: WatchTask,
     home: string,
     context: Context,
+    from?: number,
 ): Promise<boolean> {
     let started = false;
     await api.commit(async (tx) => {
         const page = await tx.scanTasks({ conversationId: api.conversationId, kind: WATCH_KIND, order: "descending" }, 50);
         if (page.items.some((task) => task.state.status !== "terminal" && !task.abortRequested)) return undefined;
-        await tx.createTask(watch, { home, boot: BOOT }, {
+        const previous = from === undefined ? undefined : (await tx.scanTasks({ conversationId: pocketId(from), kind: WATCH_KIND, order: "descending" }, 1)).items[0];
+        const pending = (previous?.state.checkpoint as WatchState | undefined)?.pending?.filter((item) => item.kind === "wake");
+        await tx.createTask(watch, { home, boot: BOOT, pending }, {
             ownership: { kind: "conversation" },
             background: true,
             abandonOnRestart: false,
@@ -2569,7 +2897,7 @@ function transcriptText(messages: readonly { role: string; content: unknown }[],
  * The Pocket worker registry and the bridge that serves Firstmate's backend adapter (bin/backends/pi-pocket.sh): one
  * per server process, shared by every home this server's main sessions supervise.
  */
-function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
+function createWorkers(host: Partial<Host>, web: PocketSurface | undefined, handoffs: SessionHandoffs) {
     const disposed = new AbortController();
     web?.onDispose?.(() => disposed.abort());
     const requestFor = requests(host);
@@ -2597,6 +2925,47 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
         await privateDir(join(bridgeDir(record.home), "workers"));
         await writeJson(recordPath(record.home, record.task), record);
         bySession.set(record.session, record);
+    }
+
+    async function localRecords(home: string, main: number): Promise<WorkerRecord[]> {
+        const dir = join(bridgeDir(home), "workers");
+        const names = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== "ENOENT") throw error;
+            return [] as string[];
+        });
+        const records: WorkerRecord[] = [];
+        for (const name of names) {
+            if (!name.endsWith(".json") || !validTask(name.slice(0, -5))) continue;
+            const record = await readJson<WorkerRecord>(join(dir, name));
+            if (record?.home === home && record.main === main && record.task === name.slice(0, -5) &&
+                record.runnerGeneration === undefined && validPocketId(record.session)) records.push(record);
+        }
+        return records;
+    }
+
+    async function moveLocal(records: WorkerRecord[], main: number, addresses?: ReadonlyMap<number, string>): Promise<void> {
+        for (const record of records) await lane(record.session, async () => {
+            const current = await byTask(record.home, record.task);
+            if (current?.session === record.session && current.main === record.main) {
+                await save({ ...current, main, address: addresses?.get(record.session) ?? current.address });
+            }
+        });
+    }
+
+    async function moveRunnerProjection(from: number, to: number, home: string, generation: string) {
+        if (runnerIndexPath === undefined) return;
+        await ready;
+        await changeRecord(runnerIndexPath, async () => {
+            const index = await readJson<Record<string, WorkerRecord>>(runnerIndexPath) ?? {};
+            const moved = Object.values(index).filter((record) => record.main === from && record.home === home && record.runnerGeneration === generation);
+            if (moved.length === 0) return;
+            for (const record of moved) index[record.session] = { ...record, main: to };
+            await writeJson(runnerIndexPath, index);
+            for (const record of moved) {
+                const current = bySession.get(record.session);
+                bySession.set(record.session, { ...(current ?? record), main: to });
+            }
+        });
     }
 
     /** Keep the hook projection available before the runner reconnects. Fleet records stay on the runner. */
@@ -3151,13 +3520,15 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
                         if (owner === "other") break;
                         if (owner === "owned") {
                             const dir = bridgeDir(home);
-                            if (await privateDir(dir)) {
+                            if (await privateDir(dir)) await changeRecord(handoffLane(home), async () => {
+                                if ((handoffs.supportsUndo && handoffs.archives.has(Number(runtime.conversationId))) ||
+                                    await ownership(home, runtime.conversationId) !== "owned") return;
                                 await serve(home, runtime, context);
                                 if (Date.now() - reconciled >= BRIDGE_RECONCILE_MS) {
                                     reconciled = Date.now();
                                     await reconcile(home, runtime, context).catch(() => undefined);
                                 }
-                            }
+                            });
                         }
                         await pause(BRIDGE_POLL_MS, signal);
                     }
@@ -3176,7 +3547,7 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined) {
         abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
     });
 
-    return { bridge, worker, runEvent, load, serveRunner, reconcileRunner };
+    return { bridge, worker, runEvent, load, localRecords, moveLocal, moveRunnerProjection, serveRunner, reconcileRunner };
 }
 
 type Workers = ReturnType<typeof createWorkers>;
@@ -3262,6 +3633,212 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
     return branch ? (record.main as unknown as ConversationId) : undefined;
 }
 
+type Adoptable = { session: number; address?: string };
+type AdoptedChild = { session: ConversationId; address: string };
+type AdoptionTarget = { session: ConversationId; address?: never } | { address: string; session?: never };
+type AdoptionRequest = { from: ConversationId } & ({ workers: AdoptionTarget[]; replayOnly?: true } | { workers?: never; replayOnly: true });
+
+function adoptable(value: unknown): value is Adoptable {
+    if (value === null || typeof value !== "object") return false;
+    const child = value as Partial<Adoptable>;
+    return typeof child.session === "number" && validPocketId(child.session) &&
+        (child.address === undefined || (typeof child.address === "string" && child.address.length > 0));
+}
+
+function newAdoption(children: Adoptable[]): ArchiveAdoption {
+    if (!children.every(adoptable) || new Set(children.map(({ session }) => session)).size !== children.length) {
+        throw new Error("a worker or supervision record has an invalid or duplicate session or address.");
+    }
+    return { key: `firstmate-adopt-${randomUUID()}`, children };
+}
+
+/** Pocket commits the whole family or none. Recovery can look up the exact receipt without starting a move. */
+function adoptArchived(host: Partial<Host>) {
+    const linked = host.linkedSessions as (Omit<LinkedSessions, "adopt"> & {
+        adopt?: (source: ConversationId, request: AdoptionRequest, key: string) => Promise<AdoptedChild[] | null>;
+    }) | undefined;
+    if (typeof linked?.adopt !== "function") return undefined;
+    const call = linked.adopt.bind(linked);
+    let batchVerified = false;
+    const supports = async (from: number, to: number): Promise<boolean> => {
+        if (batchVerified) return true;
+        // Batch hosts support a read-only receipt lookup without worker selectors. The single-child API requires one.
+        try {
+            const receipt = await call(pocketId(to), { from: pocketId(from), replayOnly: true }, `firstmate-adopt-probe-${randomUUID()}`);
+            if (receipt !== null) throw new Error("Pocket returned an unexpected receipt for a new adoption key.");
+        } catch (error) {
+            // Only the single-child API's missing-selector response identifies that old surface.
+            // Other 400s are validation failures and must not trigger runner retirement.
+            const refusal = error as { status?: unknown; message?: unknown } | null;
+            if (refusal?.status === 400 && refusal.message === "Name the archived lead and give exactly one worker address or session id.") return false;
+            throw error;
+        }
+        batchVerified = true;
+        return true;
+    };
+    const move = async ({ from, to, adoption }: Handoff, authorize: () => boolean) => {
+        if (adoption === undefined) throw new Error("no adoption is pending");
+        if (!await supports(from, to)) throw new Error("Pi Pocket cannot verify the pending batch adoption.");
+        const authorized = authorize();
+        const { children, key } = adoption;
+        const request = { from: pocketId(from), workers: children.map(({ session }) => ({ session: pocketId(session) })) };
+        const replay = () => call(pocketId(to), { ...request, replayOnly: true }, key);
+        let receipt: AdoptedChild[] | null;
+        try {
+            receipt = authorized ? await call(pocketId(to), request, key) : await replay();
+        } catch (error) {
+            // A definite Pocket refusal can clear an uncommitted intent. Keep it on an ambiguous
+            // failure so the same destination can recover the receipt after a lost reply.
+            const status = (error as { status?: unknown } | null)?.status;
+            if (!authorized || typeof status !== "number" || status < 400 || status >= 500) throw error;
+            receipt = await replay();
+        }
+        if (receipt === null) return undefined;
+        const addresses = new Map(receipt.map(({ session, address }) => [Number(session), address] as const));
+        if (receipt.length !== children.length || addresses.size !== children.length || children.some(({ session, address }) => {
+            const adopted = addresses.get(session);
+            return typeof adopted !== "string" || adopted.length === 0 || (address !== undefined && adopted !== address);
+        })) throw new Error("Pocket's adoption receipt named a different set of sessions or addresses.");
+        return addresses;
+    };
+    return { supports, move };
+}
+
+/** Hold the regular claim mutex before asking Pocket to authorize an archive handoff. */
+async function moveLocalLock(home: string, prior: { pid: string; id: number }, to: number, authorize: () => Promise<boolean>): Promise<boolean> {
+    const receipt = join(stateOf(home), HANDOFF_RECEIPT);
+    const child = spawn(join(home, "bin", "fm-lock.sh"), ["pocket-handoff", String(prior.id), prior.pid], {
+        cwd: home, env: { ...process.env, ...markerEnv(home, pocketId(to)) }, stdio: ["pipe", "pipe", "ignore"],
+    });
+    let ready: (value: boolean) => void;
+    const waiting = new Promise<boolean>((resolve) => { ready = resolve; });
+    const exited = new Promise<boolean>((resolve) => {
+        child.on("error", () => { ready(false); resolve(false); });
+        child.on("close", (code) => { ready(false); resolve(code === 0); });
+    });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+        if (output.length > 64 || output.includes("\n")) return;
+        output += chunk.toString();
+        if (output.includes("\n")) ready(output.startsWith("ready\n"));
+    });
+    child.stdin.on("error", () => {});
+    let committing = false;
+    try {
+        if (!(await waiting) || !(await authorize())) return false;
+        await writeRecord(receipt, `${SERVER_PID}\t${prior.id}\t${to}\n`);
+        committing = true;
+        child.stdin.end("commit\n");
+        return await exited;
+    } finally {
+        if (!child.stdin.writableEnded) child.stdin.end();
+        await exited;
+        if (committing) await rm(receipt, { force: true });
+    }
+}
+
+/** The sidecar moves before the child records; a durable intent fences both owners until the writes agree. */
+function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: Workers, web?: PocketSurface) {
+    const homes = new Map<number, string>();
+    const { adopt } = handoffs;
+    type LocalHandoff = Handoff & { dataDir: string; recordsReady?: true };
+
+    const transfer = (home: string, requested: number, input?: OwnerInput) => changeRecord(handoffLane(home), async () => {
+        const { dataDir } = host;
+        if (typeof dataDir !== "string") return;
+        const prior = await localPocketLock(home);
+        if (prior === undefined || (prior.pid !== SERVER_PID && alive(Number(prior.pid)))) return;
+        const journal = handoffLane(home);
+        let pending = await readJson<LocalHandoff>(journal);
+        if (pending === undefined && await localHandoffPending(home)) throw new Error("invalid local handoff record");
+        if (pending !== undefined && pending.dataDir !== dataDir) throw new Error("the saved handoff belongs to a different Pocket server");
+        const from = pending?.from ?? prior.id;
+        const to = pending?.to ?? requested;
+        if (from === to || (prior.id !== from && prior.id !== to) || (requested !== from && requested !== to)) return;
+        const archiveAuthorized = () => adopt !== undefined && requested === to && input !== undefined && handoffs.archiveClaim(from, to, input.person);
+        const undo = () => handoffs.replacement(from, to);
+        if (pending === undefined && (prior.pid !== SERVER_PID || (undo() === undefined && !archiveAuthorized()))) return;
+        const person = pending?.person ?? undo()?.by ?? input?.person;
+        if (person === undefined || host.roleOf?.(person) !== "owner") return;
+        const record = pending?.recordsReady ? undefined : await branchRecord(home);
+        if (record?.main === from && record.starting === true) return;
+        const candidates = pending?.recordsReady ? [] : await workers.localRecords(home, from);
+        let addresses: ReadonlyMap<number, string> | undefined;
+        const authorize = async () => {
+            if (pending === undefined) {
+                if (undo() === undefined && (!archiveAuthorized() || !await adopt?.supports(from, to) || !archiveAuthorized())) return false;
+                const children: Adoptable[] = candidates.filter((worker) => worker.retired !== true && worker.archived !== true)
+                    .map(({ session, address }) => ({ session, address }));
+                if (record?.main === from && validPocketId(record.branch)) children.push({ session: record.branch, address: record.address });
+                pending = { from, to, person, dataDir, ...(undo() === undefined ? { adoption: newAdoption(children) } : {}) };
+                await writeJson(journal, pending);
+            }
+            if (pending.recordsReady || pending.adoption === undefined) return true;
+            if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
+            addresses = await adopt.move(pending, () => input?.person === person && archiveAuthorized());
+            if (addresses !== undefined) return true;
+            await rm(journal);
+            pending = undefined;
+            return false;
+        };
+        const committed = prior.id === to && prior.pid === SERVER_PID ? await authorize() : await moveLocalLock(home, prior, to, authorize);
+        if (!committed || pending === undefined) {
+            if (pending !== undefined) throw new Error("the session lock did not verify; the pending handoff can retry");
+            return;
+        }
+        if (!pending.recordsReady) {
+            await workers.moveLocal(candidates, to, addresses);
+            if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to, address: addresses?.get(record.branch) ?? record.address });
+            pending.recordsReady = true;
+            await writeJson(journal, pending);
+        }
+        return pending;
+    });
+
+    const report = (error: unknown, to: number) => host.notice?.("warning", `Firstmate handoff did not complete: ${(error as Error).message}`, pocketId(to));
+    const replaced = async ({ from, to }: Replacement) => {
+        // Undo keeps the original placement. Do not infer a server home from a runner's cwd string.
+        const home = homes.get(from);
+        if (home !== undefined && host.cwdOf?.(pocketId(to)) === home) await transfer(home, to).catch((error) => report(error, to));
+    };
+    handoffs.onReplace.add(replaced);
+    web?.onDispose?.(() => { handoffs.onReplace.delete(replaced); });
+    return {
+        async beforeRequest(home: string, api: HookApi, context: Context) {
+            const to = Number(api.conversationId);
+            if (!handoffs.supportsUndo && adopt === undefined) return undefined;
+            const prior = await localPocketLock(home);
+            if (prior?.id === to && prior.pid === SERVER_PID) homes.set(to, home);
+            const input = adopt !== undefined && handoffs.roots.has(to) && prior !== undefined && handoffs.archives.has(prior.id) ?
+                await handoffs.ownerInput(api, context) : undefined;
+            const ready = await transfer(home, to, input).catch((error) => { report(error, to); });
+            return ready?.to === to ? ready.from : undefined;
+        },
+        remember(home: string, id: ConversationId) { if (handoffs.supportsUndo) homes.set(Number(id), home); },
+        async successor(home: string, from: ConversationId) {
+            const id = Number(from);
+            const event = handoffs.replacements.get(id);
+            const ready = await transfer(home, event?.to ?? id).catch((error) => { report(error, event?.to ?? id); });
+            return ready?.from === id ? pocketId(ready.to) : undefined;
+        },
+        async finish(home: string, to: ConversationId, from: number, start: () => Promise<void>) {
+            const id = Number(to);
+            await changeRecord(handoffLane(home), async () => {
+                const pending = await readJson<LocalHandoff>(handoffLane(home));
+                if (pending?.recordsReady !== true || pending.dataDir !== host.dataDir || pending.to !== id || pending.from !== from) return;
+                const lock = await localPocketLock(home);
+                if (lock?.id !== id || lock.pid !== SERVER_PID) return;
+                // The durable tasks and the local records must both exist before either session can proceed.
+                // A restart between their commits leaves the intent for the predecessor's watcher to retry.
+                await start();
+                await rm(handoffLane(home));
+                homes.set(id, home);
+                host.notice?.("info", "This conversation now supervises the Firstmate home and its existing workers.", to);
+            }).catch((error) => report(error, id));
+        },
+    };
+}
+
 /** The slice of Pi Pocket's `web` this drop-in uses. Older apps omit `presentEntry`. */
 type PocketSurface = Partial<Pick<Web, "presentEntry" | "client" | "command" | "route" | "send" | "onDispose">>;
 
@@ -3344,10 +3921,22 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
     const presented = registerPresentations(web);
     registerCalm(host, web);
     registerClient(web);
+    const handoffs = observeHandoffs(host, web);
     const supervision = createSupervision(host);
-    const workers = createWorkers(host, web);
-    const runner = registerRunnerPreview(host, presented, supervision, workers, web);
-    const watch = createWatchTask(host, supervision, presented);
+    const workers = createWorkers(host, web, handoffs);
+    const runner = registerRunnerPreview(host, presented, supervision, workers, handoffs, web);
+    const local = localHandoffs(host, handoffs, workers, web);
+    const startSuccessor = (api: RunnerCommit, from: number, home: string, context: Context): Promise<void> =>
+        local.finish(home, api.conversationId, from, async () => {
+            await ensureWatch(api, watch, home, context, from);
+            await ensureBridge(api, workers, home, context);
+        });
+    const watch = createWatchTask(host, supervision, presented, handoffs, async (runtime, home, context) => {
+        // The old watcher can re-arm the Undo fork even while its returned message is still a draft.
+        const successor = await local.successor(home, runtime.conversationId);
+        if (successor !== undefined) await startSuccessor({ conversationId: successor, commit: runtime.commit.bind(runtime) },
+            Number(runtime.conversationId), home, context);
+    });
     registerWorkerEvents(host, web, workers);
     const lastHomeNotice = new Map<ConversationId, string>();
     const runnerBranchTools = new Set(["read", RUNNER_TOOL, REPORT_TOOL, ...CONTEXT_TOOLS]);
@@ -3669,6 +4258,7 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
             return undefined;
         }, context);
         if ((await ownership(home, api.conversationId)) === "owned") {
+            local.remember(home, api.conversationId);
             await ensureWatch(runtime as never, watch, home, context);
             await ensureBridge(runtime as never, workers, home, context);
         }
@@ -3847,10 +4437,11 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     if (main !== undefined) return branchBash(main).execute(args, api, context);
                     const before = await ownership(home, api.conversationId);
                     const result = await marked.execute(args, api, context);
-                    if (before !== "owned" && (await ownership(home, api.conversationId)) === "owned") {
-                        await ensureWatch(api, watch, home, context);
+                    if ((await ownership(home, api.conversationId)) === "owned") {
+                        local.remember(home, api.conversationId);
+                        if (before !== "owned") await ensureWatch(api, watch, home, context);
+                        await ensureBridge(api, workers, home, context);
                     }
-                    if ((await ownership(home, api.conversationId)) === "owned") await ensureBridge(api, workers, home, context);
 
                     return result;
                 },
@@ -4009,6 +4600,15 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
                     const hiddenRunnerTool = incoming.some((message, i) => message !== messages[i]);
                     if (checked.kind !== "local") return hiddenRunnerTool ? { messages } : undefined;
                     const { home } = checked;
+                    const predecessor = await local.beforeRequest(home, api, context);
+                    const handoffRuntime = api as HookApi & Partial<Pick<WatchRuntime, "commit">>;
+                    if (predecessor !== undefined && typeof handoffRuntime.commit === "function") {
+                        await startSuccessor(handoffRuntime as WatchRuntime, predecessor, home, context);
+                    }
+                    if (await ownership(home, api.conversationId) === "handoff") {
+                        return { messages: [...messages, { role: "system", content: "", timestamp: Date.now(),
+                            sections: { firstmate_handoff: "A supervision handoff is pending. This conversation is read-only until it finishes." } }] };
+                    }
                     const summary = messages.findLastIndex((message) => userText(message as never).startsWith(COMPACTED));
                     if (summary < 0) {
                         const started = await firstStart(home, messages, api, context);

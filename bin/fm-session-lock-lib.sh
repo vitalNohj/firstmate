@@ -968,6 +968,7 @@ fm_session_lock_owned_by_self() {
   local state=$1 lock_pid pids server key recorded
   lock_pid=$(cat "$state/.lock" 2>/dev/null || true)
   if server=$(fm_pi_pocket_trusted_server_pid); then
+    [ ! -e "$state/.pocket-handoff.json" ] && [ ! -L "$state/.pocket-handoff.json" ] || return 1
     [ "$lock_pid" = "$server" ] || return 1
     key=$(fm_pi_pocket_session_key) || return 1
     recorded=$(fm_session_lock_recorded_session_id "$state") || return 1
