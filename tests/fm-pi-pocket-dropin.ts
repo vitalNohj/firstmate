@@ -3361,6 +3361,120 @@ exec bash ${JSON.stringify(current)} "$@"
     assert.ok(await monitorTask(app, to));
 });
 
+test("an archive before the Undo commit keeps the runner, and a committed Undo finishes after a later archive", { skip: !runnerCapable, timeout: 120_000 }, async (t) => {
+    const fmHome = await home({ runner: true });
+    optIn(fmHome);
+    rmSync(join(fmHome, "state", ".wake-queue"));
+    copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
+    const { app, dataDir, replace, replaced } = await handoffApp(true);
+    const remote = await runnerFixture(app, fmHome);
+    t.after(async () => { await remote.close(); await app.close(); });
+    await remote.connect();
+    const { id: from } = await app.commands.createSession(owner(app), { cwd: fmHome, runner: remote.link.id });
+    await app.commands.configure(from, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
+    await say(app, from, "the last runner message before Undo");
+    await idle(app, from);
+    const old = fixtureOwner(fmHome);
+    const [, installation, homeId, , generation] = old.trimEnd().split("\t");
+    const moved = old.replace(`\t${from}\t`, "\tTO\t");
+    const stub = join(fmHome, "stub");
+    mkdirSync(stub, { recursive: true });
+    const helper = join(fmHome, "pi-pocket", "runner-owner.sh");
+    const current = join(dirname(helper), "runner-owner-current.sh");
+    copyFileSync(helper, current);
+    // Hold the server's helper call open, as a slow runner link or a busy claim mutex would.
+    writeFileSync(helper, `#!/usr/bin/env bash
+stub=${JSON.stringify(stub)}
+gate() {
+    : > "$stub/$1-entered"
+    while [ ! -e "$stub/$1-release" ]; do sleep 0.05; done
+    rm -f -- "$stub/$1-release" "$stub/$1-entered"
+}
+case "$2" in
+  rebind-prepare)
+    if [ -e "$stub/hold-prepare" ]; then
+      rm -f -- "$stub/hold-prepare"
+      out=$(bash ${JSON.stringify(current)} "$@") && code=0 || code=$?
+      gate prepare
+      printf '%s\\n' "$out"
+      exit "$code"
+    fi ;;
+  rebind)
+    if [ -e "$stub/hold-rebind" ]; then
+      rm -f -- "$stub/hold-rebind"
+      gate rebind
+      exit 1
+    fi ;;
+esac
+exec bash ${JSON.stringify(current)} "$@"
+`);
+    const to = replace.size === 0 ? await undoLast(app, from) :
+        (await app.commands.fork(from, owner(app), { place: { runner: remote.link.id, cwd: fmHome } })).id;
+    if (replace.size > 0) await app.commands.updateSession(from, owner(app), { archived: true });
+    await replaced(from, to, []);
+    const index = join(dataDir, "firstmate-runner-owners.json");
+    const fence = join(fixtureLock(fmHome), "runner-handoff");
+    const successor = moved.replace("\tTO\t", `\t${to}\t`);
+    const archiveDuring = async (gate: string) => {
+        await until(() => existsSync(join(stub, `${gate}-entered`)), `the ${gate} call to be in flight`, LONG);
+        await app.commands.updateSession(to, owner(app), { archived: true });
+        await until(() => readJsonFile(index)?.sessions[from]?.handoff?.destinationArchive?.value === true,
+            "Firstmate to record the archive of the Undo replacement", LONG);
+    };
+
+    // Archive wins: Firstmate records the archive before any Undo commit decision.
+    writeFileSync(join(stub, "hold-prepare"), "");
+    const archiveFirst = say(app, to, "finish Undo while the owner archives it");
+    try {
+        await archiveDuring("prepare");
+        assert.ok(existsSync(fence), "the runner fenced the predecessor for this Undo");
+        // An in-flight rebind from an earlier eligibility check reaches the runner now.
+        const late = callRunnerOwner(fmHome, "rebind", [installation, homeId, String(to), generation], old);
+        assert.equal(late.stdout, "uncommitted\n", late.stderr);
+        assert.equal(fixtureOwner(fmHome), old, "an in-flight rebind cannot publish an uncommitted Undo");
+    } finally {
+        writeFileSync(join(stub, "prepare-release"), "");
+        await archiveFirst;
+    }
+    await idle(app, to);
+    assert.equal(fixtureOwner(fmHome), old, "the predecessor keeps the runner");
+    assert.ok(!existsSync(fence), "the uncommitted runner fence is released");
+    const proof = readJsonFile(index).sessions[from]?.handoff;
+    assert.equal(proof?.to, to, "the Undo proof stays available");
+    assert.equal(proof?.committed, undefined);
+    assert.equal(readJsonFile(index).sessions[to], undefined);
+
+    // Commit wins: a later archive and a lost runner reply cannot revoke it.
+    await app.commands.updateSession(to, owner(app), { archived: false });
+    writeFileSync(join(stub, "hold-rebind"), "");
+    const commitFirst = say(app, to, "finish Undo after unarchive");
+    try {
+        await until(() => existsSync(join(stub, "rebind-entered")), "the rebind call to be in flight", LONG);
+        assert.equal(readJsonFile(index).sessions[from]?.handoff?.committed, true, "Firstmate commits before the runner may publish");
+        assert.equal(readFileSync(fence, "utf8"), `${old}${successor}committed\n`, "the runner holds the commit decision");
+        await archiveDuring("rebind");
+    } finally {
+        writeFileSync(join(stub, "rebind-release"), "");
+        await commitFirst;
+    }
+    await idle(app, to);
+    assert.equal(fixtureOwner(fmHome), old, "the lost runner reply published nothing");
+    assert.equal(callRunnerOwner(fmHome, "rebind-cancel", [installation, homeId, String(to), generation], old).stdout, "committed\n",
+        "the runner refuses to release a committed Undo");
+    const parked = (await app.harness.conversation(from, context))!;
+    await (await parked.submit({ type: "input", whenBusy: "followUp", requestId: crypto.randomUUID(),
+        content: "[scheduled] check the runner handoff" }, context)).wait(context);
+    assert.equal(fixtureOwner(fmHome), successor, "a retry finishes the committed move");
+    assert.ok(!existsSync(fence));
+    const { sessions } = readJsonFile(index);
+    assert.equal(sessions[from], undefined);
+    assert.equal(sessions[to].generation, fixtureGeneration(old));
+    assert.equal(sessions[to].archived?.value, true, "the committed successor keeps its later archive");
+    await app.commands.updateSession(to, owner(app), { archived: false });
+    assert.match(await runnerToolCall(app, to, "status"), /^Runner monitoring:/);
+    assert.ok(await monitorTask(app, to));
+});
+
 test("a runner keeps its generation, worker and owner index across Undo and archive handoffs", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);

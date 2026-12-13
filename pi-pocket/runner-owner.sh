@@ -4,11 +4,12 @@
 # Claim the runner home's native lock slot and run its bounded startup preview.
 # Print a status line followed by an owner line (held) or digest (started).
 # Only pass a previous owner line for an observed archive or an explicit handoff.
-# rebind-prepare, rebind-cancel and rebind use the claim arguments and require the exact previous owner.
-# They keep the settled generation, startup receipt, supervisor state and worker leases.
+# rebind-prepare, rebind-cancel, rebind-commit and rebind use the claim arguments and require the exact
+# previous owner. They keep the settled generation, startup receipt, supervisor state and worker leases.
 # Prepare freezes the previous owner's lifecycle commands before listing workers under the claim mutex.
 # If the successor already owns the lock, it only lists workers for receipt recovery.
-# Cancel releases that exact preparation; rebind publishes the owner and updates the workers.
+# Commit records Pocket's durable decision on that preparation; cancel releases only an uncommitted one
+# and prints committed otherwise. Rebind publishes only a committed preparation and updates the workers.
 #
 # runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
@@ -37,7 +38,7 @@ shift 7
 previous=
 case "$operation" in
   claim) [ "$#" -le 1 ] || exit 2; previous=${1:-} ;;
-  rebind|rebind-prepare|rebind-cancel) [ "$#" -eq 1 ] || exit 2; previous=$1 ;;
+  rebind|rebind-prepare|rebind-cancel|rebind-commit) [ "$#" -eq 1 ] || exit 2; previous=$1 ;;
   recover) [ "$#" -eq 0 ] || exit 2 ;;
   branch-posture-enter) [ "$#" -ge 1 ] && [ "$#" -le 7 ] || exit 2 ;;
   verify-owner) [ "$#" -eq 0 ] || exit 2 ;;
@@ -160,15 +161,38 @@ if [[ "$operation" = rebind || "$operation" = rebind-* ]]; then
   [ "$owner" = "$previous" ] || [ "$owner" = "$owner_line" ] || refuse changed
   fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
   fence="$previous"$'\n'"$owner_line"
+  committed="$fence"$'\ncommitted'
+  fence_state=none
   if [ -e "$handoff" ] || [ -L "$handoff" ]; then
-    [ -f "$handoff" ] && [ ! -L "$handoff" ] && [ -O "$handoff" ] && [ "$(cat "$handoff")" = "$fence" ] || refuse changed
-  elif [ "$operation" = rebind ] && [ "$owner" = "$previous" ]; then
+    [ -f "$handoff" ] && [ ! -L "$handoff" ] && [ -O "$handoff" ] || refuse changed
+    case "$(cat "$handoff")" in
+      "$fence") fence_state=prepared ;;
+      "$committed") fence_state=committed ;;
+      *) refuse changed ;;
+    esac
+  elif [[ "$operation" = rebind || "$operation" = rebind-commit ]] && [ "$owner" = "$previous" ]; then
     refuse changed
+  fi
+  # Pocket's commit decision, not the fence alone, lets the successor publish. An in-flight rebind sent
+  # before that decision cannot publish after an archive releases the preparation.
+  if [ "$operation" = rebind ] && [ "$owner" = "$previous" ] && [ "$fence_state" != committed ]; then
+    refuse uncommitted
   fi
   if [ "$operation" = rebind-cancel ]; then
     [ "$owner" = "$previous" ] || refuse changed
+    [ "$fence_state" != committed ] || refuse committed
     rm -f -- "$handoff" || refuse unavailable
     printf 'cancelled\n'
+    exit 0
+  fi
+  if [ "$operation" = rebind-commit ]; then
+    if [ "$fence_state" = prepared ]; then
+      owner_tmp=$(mktemp "$lock/handoff.pending.XXXXXX") || refuse unavailable
+      printf '%s\n' "$committed" > "$owner_tmp" || refuse unavailable
+      mv -f "$owner_tmp" "$handoff" || refuse unavailable
+      owner_tmp=
+    fi
+    printf 'committed\n'
     exit 0
   fi
   [ ! -e "$slot" ] && [ ! -L "$slot" ] || refuse busy

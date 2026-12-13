@@ -85,6 +85,8 @@ After the server restarts or the extension reloads, the same conversation verifi
 A new claim or plain archive handoff still requires a direct owner message.
 On Pi Pocket versions that support Undo on a runner, send the replacement's draft or a new message in that conversation to finish the handoff and resume the monitor.
 If you archive the replacement while the runner handoff is still pending, unarchive it and send a message there to resume.
+Firstmate commits the Undo before the runner can move the lock, and Firstmate records each archive in the same order.
+An archive before that commit keeps the previous conversation in charge of the runner; after it, the next message in either conversation finishes the move.
 A lost link, elapsed time, server restart, or removal of the opt-in does not clear the lock.
 The add-on never falls back to server files, even if two computers use the same path.
 
