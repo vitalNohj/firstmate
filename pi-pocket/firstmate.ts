@@ -2531,7 +2531,10 @@ function createWatchTask(host: Partial<Host>, supervision: Supervision, presente
                 if (archived() || owner === "handoff") {
                     await handOver(runtime, home, context);
                     owner = await ownership(home, id);
-                    if (owner === "handoff" || (archived() && owner === "owned")) {
+                    // After a restart the archived main's lock names a stopped server. Wait as a live archive does until
+                    // a successor takes the lock, so an unarchive before that still resumes this watcher.
+                    const waiting = owner === "owned" || (owner === "missing" && (await localPocketLock(home))?.id === Number(id));
+                    if (owner === "handoff" || (archived() && waiting)) {
                         await runtime.sleepUntil(runtime.now() + HOME_RETRY_MS, checkpoint, context);
                         return;
                     }
@@ -3946,7 +3949,8 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             const prior = await localPocketLock(home);
             if (prior?.id === to && prior.pid === SERVER_PID) homes.set(to, home);
             const claimable = adopt !== undefined && handoffs.roots.has(to) && prior !== undefined && (handoffs.archives.has(prior.id) ||
-                (prior.id === to && prior.pid === SERVER_PID && await archivedPredecessor(home, to, host.requesterOf?.(api.conversationId)) !== undefined));
+                (prior.id === to && prior.pid === SERVER_PID && await archivedPredecessor(home, to, host.requesterOf?.(api.conversationId))
+                    .catch((error) => { report(error, to); }) !== undefined));
             const input = claimable ? await handoffs.ownerInput(api, context) : undefined;
             const ready = await transfer(home, to, input).catch((error) => { report(error, to); });
             return ready?.to === to ? ready.from : undefined;

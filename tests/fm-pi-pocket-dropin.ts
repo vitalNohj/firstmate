@@ -3094,6 +3094,16 @@ test("a new owner session that already reclaimed the stale lock still adopts the
     await assertAdopted(app, fmHome, id, successor, branch, worker);
 });
 
+test("an archived main's watcher waits after a restart until a successor takes the lock", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id } = await archiveAndRestart();
+    await until(async () => (await watchTask(app, id))?.state.checkpoint !== undefined, "the recovered watcher", LONG);
+    // The lock still names the archived main under a stopped server. Only a successor's claim ends its watcher, so an
+    // unarchive first can resume it. This reopen keeps the process, so the restart's lock re-take cannot run here.
+    await new Promise((resolve) => setTimeout(resolve, 7000));
+    assert.notEqual((await watchTask(app, id))?.state.status, "terminal", "no successor took the lock, so the watcher waits");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+});
+
 test("a restart keeps an unarchived main and an earlier session out of the archive handoff", { timeout: 90_000 }, async () => {
     const { app, dataDir, fmHome, id } = await handoffMain();
     const worker = await spawnWorker(fmHome, id, "restart-unarchived", worktree("restart-unarchived"));
