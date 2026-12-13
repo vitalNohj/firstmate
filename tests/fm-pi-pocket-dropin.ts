@@ -3136,10 +3136,22 @@ const unmoved = (app: App, fmHome: string, id: number, holder: number, branch: n
 };
 
 test("the lock holder adopts an archived main's workers when the drop-in missed the archive and its own creation", { timeout: 90_000 }, async () => {
-    const { app, fmHome, id, branch, worker, successor } = await missedArchive(true);
+    const { app, fmHome, id, branch, worker, successor, fixture } = await missedArchive(true);
     reclaimLock(fmHome, successor);
+    // A stale record names a newer main, so it goes first. Pocket refuses it for a reason other than its archive.
+    const stale = Number(await newSession(app, fmHome));
+    const workers = join(fmHome, "state", "pocket-bridge", "workers");
+    writeFileSync(join(workers, "stale-main.json"), JSON.stringify({ ...workerRecord(fmHome, "restart-archive"), task: "stale-main", main: stale, session: 999_999 }));
+    const asked: number[] = [];
+    fixture.aroundAdoption = async (call, _to, request) => {
+        if (request.replayOnly === true) return call();
+        asked.push(request.from);
+        if (request.from === stale) throw Object.assign(new Error("The owner must have started both leads."), { status: 403 });
+        return call();
+    };
     await say(app, successor, "supervise the archived home");
     await assertAdopted(app, fmHome, id, successor, branch, worker);
+    assert.deepEqual(asked, [stale, id], "the refused stale main does not hide the archived one in the same message");
 });
 
 test("a missed-archive takeover waits until Pocket says the old main is archived", { timeout: 90_000 }, async () => {

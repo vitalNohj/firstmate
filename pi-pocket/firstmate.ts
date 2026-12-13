@@ -3914,14 +3914,14 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
     // When the drop-in saw both the archive and the root, the saved claim's order rule stands.
     const missed = (from: number, to: number) => !handoffs.replacements.has(from) && !handoffs.archives.has(to) &&
         (!handoffs.archives.has(from) || !handoffs.roots.has(to));
-    const missedPredecessor = async (home: string, to: number) => {
+    const missedPredecessor = async (home: string, to: number, skip?: ReadonlySet<number>) => {
         const settled = `${home}\0${String(to)}`;
         if (adopt === undefined || handoffs.archives.has(to) || settledMissed.has(settled)) return undefined;
         const epoch = missedEpoch;
         // A main that Pocket refused waits for its next archive event. The newest saved archive goes first.
-        const from = (await recordedMains(home, to)).filter((main) => missed(main, to) && !refusedMissed.has(`${String(main)}:${String(to)}`))
+        const from = (await recordedMains(home, to)).filter((main) => missed(main, to) && !skip?.has(main) && !refusedMissed.has(`${String(main)}:${String(to)}`))
             .sort((a, b) => (handoffs.archives.get(b) ?? 0) - (handoffs.archives.get(a) ?? 0) || b - a)[0];
-        if (from === undefined && !await localHandoffPending(home) && epoch === missedEpoch) settledMissed.add(settled);
+        if (from === undefined && skip === undefined && !await localHandoffPending(home) && epoch === missedEpoch) settledMissed.add(settled);
         return from;
     };
     /** A top-level lead of its own: not a Firstmate worker or supervision session, and its history starts in it. */
@@ -3933,7 +3933,9 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         return first !== undefined && first.conversationId === id;
     };
 
-    const transfer = (home: string, requested: number, input?: OwnerInput, lead = false) => changeRecord(handoffLane(home), async () => {
+    /** `skip` asks Pocket about a recorded main the drop-in did not see archived, and collects the mains it refuses. */
+    const transfer = (home: string, requested: number, input?: OwnerInput, skip?: Set<number>) => changeRecord(handoffLane(home), async () => {
+        const lead = skip !== undefined;
         const { dataDir } = host;
         if (typeof dataDir !== "string") return;
         const prior = await localPocketLock(home);
@@ -3944,7 +3946,7 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         if (pending !== undefined && pending.dataDir !== dataDir) throw new Error("the saved handoff belongs to a different Pocket server");
         const held = pending === undefined && prior.id === requested && prior.pid === SERVER_PID;
         const from = pending?.from ?? (held ? await archivedPredecessor(home, requested, input?.person) ??
-            (lead && input !== undefined ? await missedPredecessor(home, requested) : undefined) : undefined) ?? prior.id;
+            (lead && input !== undefined ? await missedPredecessor(home, requested, skip) : undefined) : undefined) ?? prior.id;
         const to = pending?.to ?? requested;
         if (from === to || (prior.id !== from && prior.id !== to) || (requested !== from && requested !== to)) return;
         const savedClaim = () => adopt !== undefined && requested === to && input !== undefined && handoffs.archiveClaim(from, to, input.person);
@@ -3977,6 +3979,7 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             let active = false;
             const epoch = missedEpoch;
             addresses = await adopt.move(pending, () => input?.person === person && archiveAuthorized(), (error) => {
+                if (!savedClaim()) skip?.add(from);
                 active = (error as { status?: unknown; message?: unknown } | null)?.status === 409 &&
                     (error as { message?: unknown }).message === POCKET_NOT_ARCHIVED;
             });
@@ -4024,11 +4027,12 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             const waiting = !saved && held && await missedPredecessor(home, to).catch((error) => { report(error, to); }) !== undefined;
             const lead = waiting && await ownLead(home, api, context).catch((error) => { report(error, to); return false; });
             const input = saved || lead ? await handoffs.ownerInput(api, context) : undefined;
-            // Each refusal rules out one recorded main, so a few stale ones cannot hide the archived one.
+            // Each refusal rules out one recorded main for this request, so a few stale ones cannot hide the archived one.
+            const skip = lead && input !== undefined ? new Set<number>() : undefined;
             for (let attempt = 0; ; attempt += 1) {
-                const refusals = refusedMissed.size;
-                const ready = await transfer(home, to, input, lead).catch((error) => { report(error, to); });
-                if (ready !== undefined || !lead || input === undefined || refusedMissed.size === refusals || attempt >= 3) {
+                const refused = skip?.size;
+                const ready = await transfer(home, to, input, skip).catch((error) => { report(error, to); });
+                if (ready !== undefined || skip === undefined || skip.size === refused || attempt >= 3) {
                     return ready?.to === to ? ready.from : undefined;
                 }
             }
