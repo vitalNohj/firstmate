@@ -244,14 +244,14 @@ function rebind(from, to, writeRecords) {
       const record = json(recordPath(task));
       if (intent === null || record === null || record.task !== task || record.key !== intent.key || record.home !== home ||
           record.runnerGeneration !== generation || ![Number(from), Number(to)].includes(record.main) ||
-          !Number.isSafeInteger(record.session) || record.session < 1) refuse('worker start has no matching binding');
+          !Number.isSafeInteger(record.session) || record.session < 1 || typeof record.address !== 'string' || !record.address) refuse('worker start has no matching binding');
       entries.push(record);
     }
   }
   if (writeRecords) {
     for (const record of entries) if (record.main !== Number(to)) write(recordPath(record.task), { ...record, main: Number(to) });
   } else {
-    print(entries.filter((record) => record.archived !== true && record.retired !== true).map(({ session }) => session));
+    print(entries.filter((record) => record.archived !== true && record.retired !== true).map(({ session, address }) => ({ session, address })));
   }
 }
 

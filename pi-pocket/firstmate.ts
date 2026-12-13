@@ -462,7 +462,7 @@ function observeHandoffs(host: Partial<Host>, web?: PocketSurface) {
         return archived !== undefined && !replacements.has(from) && !archives.has(to) && root?.person === person &&
             root.order > archived && host.roleOf?.(person) === "owner" && host.requesterOf?.(pocketId(to)) === person;
     };
-    return { supportsUndo, roots, archives, replacements, onArchive, onReplace, ownerInput, replacement, archiveClaim };
+    return { supportsUndo, roots, archives, replacements, onArchive, onReplace, ownerInput, replacement, archiveClaim, adopt: adoptArchived(host) };
 }
 
 type SessionHandoffs = ReturnType<typeof observeHandoffs>;
@@ -547,7 +547,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     const branches = new Map<number, number>();
     const requestFor = requests(host);
     const branchNotices = new Map<number, string>();
-    const adopt = adoptArchived(host);
+    const { adopt } = handoffs;
 
     const load = async (): Promise<RunnerIndex> => {
         const file = await lstat(path).catch((error: NodeJS.ErrnoException) => {
@@ -1080,13 +1080,18 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const check = await call("rebind-check");
             if (runnerOperationUnsupported(check)) return refused(RUNNER_UPDATE_REQUIRED.detail);
             const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
-            if (!Array.isArray(children) || !children.every(validPocketId)) return refused(check.stdout.trim() || "runner lock or worker records did not verify.");
+            if (!Array.isArray(children) || !children.every(adoptable)) return refused(check.stdout.trim() || "runner lock or worker records did not verify.");
             if (!authorized()) return undefined;
             if (!undo) {
                 if (adopt === undefined) return undefined;
-                if (old.branch?.closed !== true && old.branch?.session !== undefined) children.push(old.branch.session);
-                if (children.length > 0) await adopt(from, id, children);
+                const branch = old.branch;
+                if (branch?.closed !== true && branch?.session !== undefined) {
+                    if (branch.address === undefined) return refused("the supervision session has no recorded link address.");
+                    children.push({ session: branch.session, address: branch.address });
+                }
+                await adopt(from, id, children, authorized);
             }
+            if (!authorized()) return undefined;
             const ran = await call("rebind");
             if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
             await workers.moveRunnerProjection(from, id, home, old.generation);
@@ -1498,6 +1503,7 @@ const say = (text: string, isError = false) => ({ output: [{ type: "text" as con
 type BranchRecord = {
     main: number;
     branch: number;
+    address?: string;
     start: number;
     /**
      * Set while a start is under way, before Pi Pocket names the new session: every session in the home but main is
@@ -1762,7 +1768,7 @@ function createSupervision(host: Partial<Host>) {
         const path = join(stateOf(home), BRANCH_RECORD);
         await writeJson(path, { main: Number(main), branch: 0, start, starting: true } satisfies BranchRecord);
         try {
-            const { session } = await linked.start(
+            const { session, address } = await linked.start(
                 main,
                 {
                     title: BRANCH_TITLE,
@@ -1773,7 +1779,7 @@ function createSupervision(host: Partial<Host>) {
                 },
                 `firstmate-supervision-${hash(home)}-${String(start)}`,
             );
-            await writeJson(path, { main: Number(main), branch: Number(session), start } satisfies BranchRecord);
+            await writeJson(path, { main: Number(main), branch: Number(session), address, start } satisfies BranchRecord);
             latches.delete(home);
 
             return session;
@@ -3462,20 +3468,41 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
     return branch ? (record.main as unknown as ConversationId) : undefined;
 }
 
+type Adoptable = { session: number; address: string };
+
+function adoptable(value: unknown): value is Adoptable {
+    if (value === null || typeof value !== "object") return false;
+    const child = value as Partial<Adoptable>;
+    return typeof child.session === "number" && validPocketId(child.session) && typeof child.address === "string" && child.address.length > 0;
+}
+
 /** The core must move the linked family before Firstmate publishes a different lock holder. */
 function adoptArchived(host: Partial<Host>) {
     const linked = host.linkedSessions as (LinkedSessions & {
-        adopt?: (source: ConversationId, request: { from: number; children: number[] }, key: string) => Promise<unknown>;
+        adopt?: (source: ConversationId, request: { from: ConversationId; address: string }, key: string) =>
+            Promise<{ session: ConversationId; address: string }>;
     }) | undefined;
-    return typeof linked?.adopt === "function" ? (from: number, to: number, children: number[]) =>
-        linked.adopt!(pocketId(to), { from, children }, `firstmate-adopt-${from}-${to}`) : undefined;
+    if (typeof linked?.adopt !== "function") return undefined;
+    const destinations = new Map<number, number>();
+    return async (from: number, to: number, children: Adoptable[], authorized: () => boolean) => {
+        const destination = destinations.get(from);
+        if (destination !== undefined && destination !== to) throw new Error(`continue the pending handoff in conversation ${destination}.`);
+        if (!children.every(adoptable)) throw new Error("an existing worker or supervision session has no verified link address.");
+        for (const { session, address } of children) {
+            if (!authorized()) throw new Error("owner authority changed during handoff.");
+            const receipt = await linked.adopt!(pocketId(to), { from: pocketId(from), address }, `firstmate-adopt-${from}-${to}-${session}`);
+            // A partial adoption must continue to the same new owner; stable keys replay the accepted moves.
+            destinations.set(from, to);
+            if (Number(receipt.session) !== session || receipt.address !== address) throw new Error("Pocket's adoption receipt named a different session or address.");
+        }
+    };
 }
 
 /** Local archive and Undo share one compare-and-transfer path and leave the PID (and its leases) alone. */
 function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: Workers, web?: PocketSurface) {
     const homes = new Map<number, string>();
     const moved = new Map<number, number>();
-    const adopt = adoptArchived(host);
+    const { adopt } = handoffs;
     const lockKey = (home: string) => join(stateOf(home), HANDOFF_RECEIPT);
 
     const transfer = (home: string, to: number, input?: OwnerInput) => changeRecord(lockKey(home), async () => {
@@ -3487,10 +3514,16 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         if (record?.main === from && record.starting === true) return;
         const candidates = await workers.localRecords(home, from);
         if (undo === undefined) {
-            if (adopt === undefined || input === undefined || !handoffs.archiveClaim(from, to, input.person)) return;
-            const children = candidates.filter((worker) => worker.retired !== true && worker.archived !== true).map(({ session }) => session);
-            if (record?.main === from && validPocketId(record.branch)) children.push(record.branch);
-            if (children.length > 0) await adopt(from, to, children);
+            if (adopt === undefined || input === undefined) return;
+            const authorized = () => handoffs.archiveClaim(from, to, input.person);
+            const children = candidates.filter((worker) => worker.retired !== true && worker.archived !== true)
+                .map(({ session, address }) => ({ session, address }));
+            if (record?.main === from && validPocketId(record.branch)) {
+                if (record.address === undefined) throw new Error("the supervision session has no recorded link address.");
+                children.push({ session: record.branch, address: record.address });
+            }
+            await adopt(from, to, children, authorized);
+            if (!authorized()) return;
         } else if (handoffs.replacement(from, to) === undefined) return;
 
         await workers.moveLocal(candidates, to);

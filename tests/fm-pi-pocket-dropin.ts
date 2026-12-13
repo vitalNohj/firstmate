@@ -435,7 +435,7 @@ const route = (request: unknown) => {
 type FixtureReplacement = { from: number; to: number; by: string };
 type HandoffFixture = {
     replace: Set<(event: FixtureReplacement) => unknown>;
-    adopt(from: number, to: number, children: number[]): Promise<void>;
+    adopt(from: number, to: number, address: string): Promise<{ session: number; address: string }>;
 };
 const fakeHandoffs = new Map<string, HandoffFixture>();
 (globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.tests.handoffs")] = fakeHandoffs;
@@ -459,7 +459,7 @@ export default function (host, web) {
             fixture.replace.add(listener);
             return () => fixture.replace.delete(listener);
         },
-        linkedSessions: { ...host.linkedSessions, adopt(to, { from, children }) { return fixture.adopt(from, Number(to), children); } },
+        linkedSessions: { ...host.linkedSessions, adopt(to, { from, address }) { return fixture.adopt(Number(from), Number(to), address); } },
     }, web);
 }
 `);
@@ -2438,11 +2438,17 @@ test("runner ownership survives app restart, refuses a concurrent main, and hand
     await runner.connect(app);
     assert.equal(fixtureOwner(fmHome), first, "reconnect alone does not run a release");
     await say(app, rival, "start now that the previous owner was archived");
+    let successor = rival;
+    if (typeof app.linkedSessions.adopt === "function") {
+        assert.equal(fixtureOwner(fmHome), first, "a pre-existing rival cannot use automatic adoption");
+        successor = await main();
+        await say(app, successor, `take over ${fixtureGeneration(first)}`);
+    }
     const second = fixtureOwner(fmHome);
-    assert.match(second, new RegExp(`\\t${rival}\\t`));
+    assert.match(second, new RegExp(`\\t${successor}\\t`));
     assert.equal(readFileSync(retiredOwner(fmHome, first), "utf8"), first);
     assert.match(readFileSync(join(fixtureLock(fmHome), "digest"), "utf8"), /SECOND START SENTINEL/);
-    assert.match(await runnerToolCall(app, rival, "ack", { receipt: priorReceipt }), /refused/i, "a successor cannot replay the retired generation's receipt");
+    assert.match(await runnerToolCall(app, successor, "ack", { receipt: priorReceipt }), /refused/i, "a successor cannot replay the retired generation's receipt");
     assert.ok(lines(join(state, ".wake-queue")).some((row) => row.includes("startup-gap.turn-ended")));
     const oldArgs = first.trimEnd().split("\t").slice(1);
     await until(() => {
@@ -2865,25 +2871,27 @@ async function handoffApp(enable: boolean) {
     const dataDir = mkdtempSync(join(root, "handoff-fixture-"));
     const replace = new Set<(event: FixtureReplacement) => unknown>();
     const { LinkedSessionPeersDoc } = await import(join(checkout, "src", "server", "docs.ts"));
-    const adopt = (from: number, to: number, children: number[]) => app.commit(async (tx) => {
+    const move = (from: number, to: number, selected: number[] | string) => app.commit(async (tx) => {
         const { items } = await app.sessionsIn(tx);
         assert.equal(items[from].archived, true, "the core checks that the predecessor is archived");
         const prior = await tx.doc(LinkedSessionPeersDoc, from);
         const next = await tx.doc(LinkedSessionPeersDoc, to);
+        const children = typeof selected === "string" ? [prior.peers[selected]] : selected;
         for (const child of children) {
-            const link = items[child].linkedFrom;
+            const link = items[child]?.linkedFrom;
             assert.ok(link?.id === from || link?.id === to, "only a recorded child can move");
             items[child].linkedFrom = { ...link, id: to };
             for (const [address, peer] of Object.entries(prior.peers)) {
                 if (peer === child) next.peers[address] = child;
             }
         }
+        return children[0];
     }, context);
-    fakeHandoffs.set(dataDir, { replace, adopt });
+    fakeHandoffs.set(dataDir, { replace, async adopt(from, to, address) { return { session: await move(from, to, address), address }; } });
     const app = await open(dataDir, enable, true);
     const replaced = async (from: number, to: number, children: number[]) => {
         if (replace.size === 0) return;
-        await adopt(from, to, children);
+        await move(from, to, children);
         for (const emit of replace) await emit({ from, to, by: owner(app).id });
     };
     return { app, dataDir, replace, replaced };
@@ -3013,16 +3021,14 @@ test("a runner keeps its generation, worker and owner index across Undo and arch
             assert.ok((await app.linkedSessions.list(to)).some((row) => row.address === workerRecord(fmHome, task).address));
         }
     };
-    let from = id;
-    if (replace.size > 0) {
-        // This Pocket release only implements Undo on the server. Simulate the verified host event on a runner.
-        const fork = (await app.commands.fork(id, owner(app), { place: { runner: remote.link.id, cwd: fmHome } })).id;
-        await app.commands.updateSession(id, owner(app), { archived: true });
-        await replaced(id, fork, children);
-        await say(app, fork, "continue on the runner after Undo");
-        await checkOwner(id, fork);
-        from = fork;
-    }
+    await say(app, id, "the newest runner message for Undo");
+    // The compatibility fixture supplies the replacement event on older Pocket builds without runner Undo.
+    const from = replace.size === 0 ? await undoLast(app, id) :
+        (await app.commands.fork(id, owner(app), { place: { runner: remote.link.id, cwd: fmHome } })).id;
+    if (replace.size > 0) await app.commands.updateSession(id, owner(app), { archived: true });
+    await replaced(id, from, children);
+    await say(app, from, "continue on the runner after Undo");
+    await checkOwner(id, from);
     await app.commands.updateSession(from, owner(app), { archived: true });
     await say(app, formerSibling, "do not claim from a sibling");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
