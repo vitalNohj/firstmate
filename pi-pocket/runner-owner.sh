@@ -4,9 +4,10 @@
 # Claim the runner home's native lock slot and run its bounded startup preview.
 # Print a status line followed by an owner line (held) or digest (started).
 # Only pass a previous owner line for an observed archive or an explicit handoff.
-# rebind-check and rebind use the claim arguments and require the exact previous owner.
+# rebind-prepare, rebind-cancel and rebind use the claim arguments and require the exact previous owner.
 # They keep the settled generation, startup receipt, supervisor state and worker leases.
-# rebind-check lists live worker IDs and addresses without changes; rebind updates the owner and workers.
+# Prepare freezes lifecycle commands with the usual mutex before listing workers.
+# Cancel releases that exact preparation; rebind publishes the owner and updates the workers.
 #
 # runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
@@ -35,7 +36,7 @@ shift 7
 previous=
 case "$operation" in
   claim) [ "$#" -le 1 ] || exit 2; previous=${1:-} ;;
-  rebind|rebind-check) [ "$#" -eq 1 ] || exit 2; previous=$1 ;;
+  rebind|rebind-prepare|rebind-cancel) [ "$#" -eq 1 ] || exit 2; previous=$1 ;;
   recover) [ "$#" -eq 0 ] || exit 2 ;;
   branch-posture-enter) [ "$#" -ge 1 ] && [ "$#" -le 7 ] || exit 2 ;;
   verify-owner) [ "$#" -eq 0 ] || exit 2 ;;
@@ -138,7 +139,8 @@ retire() {
 
 workers_settled() {
   local worker="$home/pi-pocket/runner-worker.mjs"
-  [ ! -e "$lock/runner-worker-command" ] && [ ! -L "$lock/runner-worker-command" ] || refuse busy
+  [ ! -e "$handoff" ] && [ ! -L "$handoff" ] || refuse changed
+  [ ! -e "$slot" ] && [ ! -L "$slot" ] || refuse busy
   if [ -e "$lock/runner-workers" ] || [ -L "$lock/runner-workers" ]; then
     [ -f "$worker" ] && [ ! -L "$worker" ] || refuse busy
     node "$worker" worker-handoff "" "$1" || refuse workers-pending
@@ -146,7 +148,8 @@ workers_settled() {
 }
 
 valid_marker || refuse invalid-home
-if [ "$operation" = rebind ] || [ "$operation" = rebind-check ]; then
+handoff="$lock/runner-handoff"
+if [[ "$operation" = rebind || "$operation" = rebind-* ]]; then
   prefix="$version"$'\t'"$installation"$'\t'"$home_id"$'\t'
   old_id=${previous#"$prefix"}
   old_id=${old_id%$'\t'"$generation"}
@@ -155,12 +158,31 @@ if [ "$operation" = rebind ] || [ "$operation" = rebind-check ]; then
   owner=$(fm_pocket_runner_lock_record "$STATE") || refuse foreign
   [ "$owner" = "$previous" ] || [ "$owner" = "$owner_line" ] || refuse changed
   fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
+  fence="$previous"$'\n'"$owner_line"
+  if [ -e "$handoff" ] || [ -L "$handoff" ]; then
+    [ -f "$handoff" ] && [ ! -L "$handoff" ] && [ -O "$handoff" ] && [ "$(cat "$handoff")" = "$fence" ] || refuse changed
+  elif [ "$operation" = rebind ] && [ "$owner" = "$previous" ]; then
+    refuse changed
+  fi
+  if [ "$operation" = rebind-cancel ]; then
+    [ "$owner" = "$previous" ] || refuse changed
+    rm -f -- "$handoff" || refuse unavailable
+    printf 'cancelled\n'
+    exit 0
+  fi
   [ ! -e "$slot" ] && [ ! -L "$slot" ] || refuse busy
   worker="$home/pi-pocket/runner-worker.mjs"
   [ -f "$worker" ] && [ ! -L "$worker" ] || refuse unavailable
   export FM_POCKET_RUNNER_COMMAND="$generation"
-  if [ "$operation" = rebind-check ]; then
-    node "$worker" worker-rebind-check "$old_id" "$conversation" || refuse workers-pending
+  if [ "$operation" = rebind-prepare ]; then
+    [ "$owner" = "$previous" ] || refuse changed
+    children=$(node "$worker" worker-rebind-check "$old_id" "$conversation") || refuse workers-pending
+    if [ ! -f "$handoff" ]; then
+      owner_tmp=$(mktemp "$lock/handoff.pending.XXXXXX") || refuse unavailable
+      printf '%s\n' "$fence" > "$owner_tmp" && mv -f "$owner_tmp" "$handoff" || refuse unavailable
+      owner_tmp=
+    fi
+    printf '%s\n' "$children"
     exit 0
   fi
   # Validate before publishing; workers are never rewritten while the predecessor still owns the lock.
@@ -173,6 +195,7 @@ if [ "$operation" = rebind ] || [ "$operation" = rebind-check ]; then
     owner_tmp=
   fi
   node "$worker" worker-rebind "$old_id" "$conversation" || refuse workers-pending
+  rm -f -- "$handoff" || refuse unavailable
   printf 'rebound\n'
   exit 0
 fi
@@ -180,6 +203,9 @@ fi
 if [ "$operation" != claim ] && [ "$operation" != recover ]; then
   [ "$(fm_pocket_runner_lock_record "$STATE")" = "$owner_line" ] || refuse changed
   fm_pocket_runner_start_complete "$STATE" "$generation" || refuse incomplete
+  if [ -e "$handoff" ] || [ -L "$handoff" ]; then
+    case "$operation" in worker-*|branch-*|handoff-check) refuse changed ;; esac
+  fi
   export FM_POCKET_RUNNER_COMMAND="$generation" FM_POCKET_RUNNER_HELPER_PID="$$"
   case "$operation" in
     verify-owner) printf 'verified\n'; exit 0 ;;

@@ -382,6 +382,7 @@ type Replacement = { from: number; to: number; by: string };
 type OwnerInput = { person: string; text: string };
 type ArchiveAdoption = { key: string; children: Adoptable[] };
 type Handoff = { from: number; to: number; person: string; adoption?: ArchiveAdoption };
+type RunnerHandoff = Handoff & { preparing?: "archive" | "undo" };
 const pocketId = (id: number) => id as unknown as ConversationId;
 const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
@@ -478,7 +479,7 @@ type RunnerBinding = {
     generation: string;
     archived?: { value: boolean; observer: string };
     retiring?: boolean;
-    handoff?: Handoff;
+    handoff?: RunnerHandoff;
     branch?: RunnerBranch;
 };
 type RunnerBranch = {
@@ -1084,13 +1085,31 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const call = (op: string) => ops.exec(["bash", helper, RUNNER_OWNER_VERSION, op, home, installation, homeId,
                 String(id), old.generation, previous], {}, context);
             const refused = (why: string): RunnerPreview => ({ notice: `Firstmate runner handoff did not complete: ${why}` });
+            const finish = (addresses?: ReadonlyMap<number, string>) => changeRecord(path, async () => {
+                const index = await load();
+                const current = index.sessions[from];
+                if (current === undefined || current.handoff?.to !== id || runnerOwner(index.installation, String(from), current) !== previous) {
+                    throw new Error("runner predecessor changed");
+                }
+                delete current.handoff;
+                if (addresses !== undefined) {
+                    const { archived: _archive, retiring: _retiring, ...binding } = current;
+                    const branchAddress = binding.branch?.session === undefined ? undefined : addresses.get(binding.branch.session);
+                    if (binding.branch !== undefined && branchAddress !== undefined) binding.branch = { ...binding.branch, address: branchAddress };
+                    index.sessions[id] = binding;
+                    delete index.sessions[from];
+                }
+                await writeJson(path, index);
+            });
+            const cancel = async (reason: string) => {
+                const result = await call("rebind-cancel");
+                if (result.code !== 0 || result.stdout !== "cancelled\n") return refused("the runner could not release the pending preparation.");
+                await finish();
+                return refused(reason);
+            };
             let pending = old.handoff;
             if (pending === undefined) {
                 if (!authorized() || (!undo && adopt === undefined)) return undefined;
-                const check = await call("rebind-check");
-                if (runnerOperationUnsupported(check)) return refused(RUNNER_UPDATE_REQUIRED.detail);
-                const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
-                if (!Array.isArray(children) || !children.every(adoptable)) return refused(check.stdout.trim() || "runner lock or worker records did not verify.");
                 pending = await changeRecord(path, async () => {
                     const index = await load();
                     const current = index.sessions[from];
@@ -1098,12 +1117,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                         throw new Error("runner predecessor changed");
                     }
                     if (!authorized()) return undefined;
-                    const branch = current.branch;
-                    if (!undo && branch !== undefined && !branch.closed) {
-                        if (branch.session === undefined) throw new Error("the previous supervision start is not confirmed");
-                        children.push({ session: branch.session, address: branch.address });
-                    }
-                    current.handoff = { from, to: id, person, ...(undo ? {} : { adoption: newAdoption(children) }) };
+                    current.handoff = { from, to: id, person, preparing: undo ? "undo" : "archive" };
                     await writeJson(path, index);
                     return current.handoff;
                 });
@@ -1111,33 +1125,45 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             }
             if (pending.from !== from || pending.to !== id || pending.person !== person) return refused("a different handoff is pending.");
             attended.delete(from);
+            if (pending.preparing !== undefined) {
+                const archive = pending.preparing === "archive";
+                if (archive && !authorized()) return cancel("the archive no longer authorizes this handoff.");
+                // Persist the server fence first. The runner then checks its command slot and freezes all late commands
+                // under the claim mutex before it returns the exact worker set.
+                const check = await call("rebind-prepare");
+                if (runnerOperationUnsupported(check)) {
+                    await finish();
+                    return refused(RUNNER_UPDATE_REQUIRED.detail);
+                }
+                const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
+                if (!Array.isArray(children) || !children.every(adoptable)) return cancel(check.stdout.trim() || "runner lock or worker records did not verify.");
+                const ready = await changeRecord(path, async () => {
+                    const index = await load();
+                    const current = index.sessions[from];
+                    if (current === undefined || current.handoff?.to !== id || runnerOwner(index.installation, String(from), current) !== previous) {
+                        throw new Error("runner predecessor changed");
+                    }
+                    if (archive && !authorized()) return undefined;
+                    const branch = current.branch;
+                    if (archive && branch !== undefined && !branch.closed) {
+                        if (branch.session === undefined) return undefined;
+                        children.push({ session: branch.session, address: branch.address });
+                    }
+                    current.handoff = { from, to: id, person, ...(archive ? { adoption: newAdoption(children) } : {}) };
+                    await writeJson(path, index);
+                    return current.handoff;
+                });
+                if (ready === undefined) return cancel("the archive or the supervision session did not verify.");
+                pending = ready;
+            }
             // A committed Pocket adoption is the authority even if the reply, archive event, or server process is lost.
             const addresses = pending.adoption === undefined ? new Map<number, string>() : await adopt?.(pending, authorized());
             if (addresses === undefined && adopt === undefined) return refused("Pi Pocket cannot verify the pending adoption.");
-            const finish = (accepted: boolean) => changeRecord(path, async () => {
-                const index = await load();
-                const current = index.sessions[from];
-                if (current === undefined || current.handoff?.to !== id || runnerOwner(index.installation, String(from), current) !== previous) {
-                    throw new Error("runner predecessor changed");
-                }
-                delete current.handoff;
-                if (accepted) {
-                    const { archived: _archive, retiring: _retiring, ...binding } = current;
-                    const branchAddress = binding.branch?.session === undefined ? undefined : addresses?.get(binding.branch.session);
-                    if (binding.branch !== undefined && branchAddress !== undefined) binding.branch = { ...binding.branch, address: branchAddress };
-                    index.sessions[id] = binding;
-                    delete index.sessions[from];
-                }
-                await writeJson(path, index);
-            });
-            if (addresses === undefined) {
-                await finish(false);
-                return refused("Pocket did not authorize the adoption.");
-            }
+            if (addresses === undefined) return cancel("Pocket did not authorize the adoption.");
             const ran = await call("rebind");
             if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
             await workers.moveRunnerProjection(from, id, home, old.generation);
-            await finish(true);
+            await finish(addresses);
             const claim = { installation, home, homeId, generation: old.generation, person };
             if (archive.get(id) !== true && ownerEligible(pocketId(id), claim)) attended.set(id, claim);
             boundIds.add(id);
@@ -3616,9 +3642,8 @@ async function moveLocalLock(home: string, prior: { pid: string; id: number }, t
 /** The sidecar moves before the child records; a durable intent fences both owners until the writes agree. */
 function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: Workers, web?: PocketSurface) {
     const homes = new Map<number, string>();
-    const moved = new Map<number, number>();
     const { adopt } = handoffs;
-    type LocalHandoff = Handoff & { dataDir: string };
+    type LocalHandoff = Handoff & { dataDir: string; recordsReady?: true };
 
     const transfer = (home: string, requested: number, input?: OwnerInput) => changeRecord(handoffLane(home), async () => {
         const { dataDir } = host;
@@ -3637,9 +3662,9 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         if (pending === undefined && (prior.pid !== SERVER_PID || (undo() === undefined && !archiveAuthorized()))) return;
         const person = pending?.person ?? undo()?.by ?? input?.person;
         if (person === undefined || host.roleOf?.(person) !== "owner") return;
-        const record = await branchRecord(home);
+        const record = pending?.recordsReady ? undefined : await branchRecord(home);
         if (record?.main === from && record.starting === true) return;
-        const candidates = await workers.localRecords(home, from);
+        const candidates = pending?.recordsReady ? [] : await workers.localRecords(home, from);
         let addresses: ReadonlyMap<number, string> | undefined;
         const authorize = async () => {
             if (pending === undefined) {
@@ -3650,7 +3675,7 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
                 pending = { from, to, person, dataDir, ...(undo() === undefined ? { adoption: newAdoption(children) } : {}) };
                 await writeJson(journal, pending);
             }
-            if (pending.adoption === undefined) return true;
+            if (pending.recordsReady || pending.adoption === undefined) return true;
             if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
             addresses = await adopt(pending, input?.person === person && archiveAuthorized());
             if (addresses !== undefined) return true;
@@ -3659,16 +3684,17 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             return false;
         };
         const committed = prior.id === to && prior.pid === SERVER_PID ? await authorize() : await moveLocalLock(home, prior, to, authorize);
-        if (!committed) {
+        if (!committed || pending === undefined) {
             if (pending !== undefined) throw new Error("the session lock did not verify; the pending handoff can retry");
             return;
         }
-        await workers.moveLocal(candidates, to, addresses);
-        if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to, address: addresses?.get(record.branch) ?? record.address });
-        await rm(journal);
-        moved.set(to, from);
-        homes.set(to, home);
-        host.notice?.("info", "This conversation now supervises the Firstmate home and its existing workers.", pocketId(to));
+        if (!pending.recordsReady) {
+            await workers.moveLocal(candidates, to, addresses);
+            if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to, address: addresses?.get(record.branch) ?? record.address });
+            pending.recordsReady = true;
+            await writeJson(journal, pending);
+        }
+        return pending;
     });
 
     const report = (error: unknown, to: number) => host.notice?.("warning", `Firstmate handoff did not complete: ${(error as Error).message}`, pocketId(to));
@@ -3687,18 +3713,31 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             if (prior?.id === to && prior.pid === SERVER_PID) homes.set(to, home);
             const input = adopt !== undefined && handoffs.roots.has(to) && prior !== undefined && handoffs.archives.has(prior.id) ?
                 await handoffs.ownerInput(api, context) : undefined;
-            await transfer(home, to, input).catch((error) => report(error, to));
-            return moved.get(to);
+            const ready = await transfer(home, to, input).catch((error) => { report(error, to); });
+            return ready?.to === to ? ready.from : undefined;
         },
         remember(home: string, id: ConversationId) { if (handoffs.supportsUndo) homes.set(Number(id), home); },
         async successor(home: string, from: ConversationId) {
             const id = Number(from);
             const event = handoffs.replacements.get(id);
-            await transfer(home, event?.to ?? id).catch((error) => report(error, event?.to ?? id));
-            const to = [...moved].find(([, prior]) => prior === id)?.[0];
-            return to === undefined || handoffs.archives.has(to) ? undefined : pocketId(to);
+            const ready = await transfer(home, event?.to ?? id).catch((error) => { report(error, event?.to ?? id); });
+            return ready?.from === id ? pocketId(ready.to) : undefined;
         },
-        rearmed(id: ConversationId) { moved.delete(Number(id)); },
+        async finish(home: string, to: ConversationId, from: number, start: () => Promise<void>) {
+            const id = Number(to);
+            await changeRecord(handoffLane(home), async () => {
+                const pending = await readJson<LocalHandoff>(handoffLane(home));
+                if (pending?.recordsReady !== true || pending.dataDir !== host.dataDir || pending.to !== id || pending.from !== from) return;
+                const lock = await localPocketLock(home);
+                if (lock?.id !== id || lock.pid !== SERVER_PID) return;
+                // The durable tasks and the local records must both exist before either session can proceed.
+                // A restart between their commits leaves the intent for the predecessor's watcher to retry.
+                await start();
+                await rm(handoffLane(home));
+                homes.set(id, home);
+                host.notice?.("info", "This conversation now supervises the Firstmate home and its existing workers.", to);
+            }).catch((error) => report(error, id));
+        },
     };
 }
 
@@ -3789,12 +3828,11 @@ export default function createFirstmate(host: Partial<Host> = {}, web?: PocketSu
     const workers = createWorkers(host, web, handoffs);
     const runner = registerRunnerPreview(host, presented, supervision, workers, handoffs, web);
     const local = localHandoffs(host, handoffs, workers, web);
-    const startSuccessor = async (api: RunnerCommit, from: number, home: string, context: Context): Promise<void> => {
-        if ((await ownership(home, api.conversationId)) !== "owned" || handoffs.archives.has(Number(api.conversationId))) return;
-        await ensureWatch(api, watch, home, context, from);
-        await ensureBridge(api, workers, home, context);
-        local.rearmed(api.conversationId);
-    };
+    const startSuccessor = (api: RunnerCommit, from: number, home: string, context: Context): Promise<void> =>
+        local.finish(home, api.conversationId, from, async () => {
+            await ensureWatch(api, watch, home, context, from);
+            await ensureBridge(api, workers, home, context);
+        });
     const watch = createWatchTask(host, supervision, presented, handoffs, async (runtime, home, context) => {
         // The old watcher can re-arm the Undo fork even while its returned message is still a draft.
         const successor = await local.successor(home, runtime.conversationId);

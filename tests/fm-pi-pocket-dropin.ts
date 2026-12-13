@@ -2964,6 +2964,39 @@ test("Undo hands the lock, branch and live worker over to the proven replacement
     assert.notEqual(await spawnWorker(fmHome, successor, "undo-worker", wt), worker);
 });
 
+test("local Undo recovers its background tasks after the owner records move", { timeout: 75_000 }, async (t) => {
+    const { app, dataDir, fmHome, id, branch, replaced } = await handoffMain();
+    const worker = await spawnWorker(fmHome, id, "undo-resume", worktree("undo-resume"));
+    await idle(app, worker);
+    await say(app, id, "message to Undo before restarting Pocket");
+    await idle(app, id);
+    const transaction = await app.harness.commit((tx) => Object.getPrototypeOf(tx), context);
+    const createTask = transaction.createTask;
+    const fault = t.mock.method(transaction, "createTask", function (task, ...args) {
+        if (task.definition.name === "x.firstmate.pocket-bridge") throw new Error("fixture stopped before saving the successor's bridge task");
+        return createTask.call(this, task, ...args);
+    });
+    const to = await undoLast(app, id);
+    await replaced(id, to, [branch, worker]);
+    await until(() => fault.mock.calls.some(({ error }) => error?.message === "fixture stopped before saving the successor's bridge task"),
+        "the successor's bridge task commit to refuse", LONG);
+    const pending = join(fmHome, "state", ".pocket-handoff.json");
+    assert.equal(readJsonFile(pending)?.recordsReady, true, "handoff is not complete until both background tasks exist");
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${to}`);
+    assert.equal(workerRecord(fmHome, "undo-resume").main, to);
+    assert.ok(await watchTask(app, to));
+    assert.equal(await bridgeTask(app, to), undefined);
+    await app.close();
+    fault.mock.restore();
+    const restarted = await open(dataDir, true, true);
+    apps.push(restarted);
+    await bridgeUp(fmHome, to);
+    assert.equal(localPocketLock(fmHome), `pi-pocket:${to}`, "the predecessor does not reclaim the lock on restart");
+    assert.ok(!existsSync(pending), "recovery completed without an owner message or a replacement event replay");
+    const delivered = await bridgeCall(fmHome, to, ["send", "--session", String(worker), "--text", "continue after restart"]);
+    assert.equal(delivered.code, 0, `${delivered.out}${delivered.err}`);
+});
+
 test("plain archive admits only a new owner session and moves the recorded workers and branch", { timeout: 75_000 }, async () => {
     const { app, fmHome, id, replace } = await handoffMain();
     const branchPath = join(fmHome, "state", ".pocket-branch");
@@ -3112,7 +3145,7 @@ test("a runner keeps its generation, worker and owner index across Undo and arch
     rmSync(join(fmHome, "state", ".wake-queue"));
     copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
     writeFileSync(join(fmHome, "config", "backend"), "pi-pocket\n");
-    const { app: initial, dataDir, replace, replaced } = await handoffApp(false);
+    const { app: initial, dataDir, replace, replaced, fixture } = await handoffApp(false);
     let app = initial;
     const grants = enableRunnerWorkerGrants(app);
     await app.setExtensionEnabled(owner(app), "firstmate.ts", true);
@@ -3185,8 +3218,31 @@ exec ${JSON.stringify(mv)} "$@"
     await say(app, formerSibling, "do not claim from a sibling");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
     const next = await create();
+    const slot = join(fixtureLock(fmHome), "runner-worker-command");
+    mkdirSync(slot, { mode: 0o700 });
+    await say(app, next, "do not claim while a lifecycle command holds its slot");
+    rmdirSync(slot);
+    assert.equal(readJsonFile(index).sessions[from].handoff, undefined, "a busy runner leaves no pending adoption");
+    if (grants) assert.equal(app.sessionMeta(children[0])?.linkedFrom?.id, from);
+
+    let fenced = false;
+    fixture.aroundAdoption = async (call, to, request) => {
+        assert.equal(to, next);
+        assert.deepEqual(request.workers.map(({ session }) => session).sort(), [...children].sort());
+        const old = fixtureOwner(fmHome).trimEnd().split("\t").slice(1);
+        const late = callRunnerOwner(fmHome, "try-worker-run", old, [crypto.randomUUID(), JSON.stringify({ operation: "spawn", task, args: [] })]);
+        assert.equal(late.stdout, "changed\n", "even a command that already reached the runner cannot start after the snapshot");
+        assert.ok(!existsSync(slot));
+        fenced = true;
+        return call();
+    };
     writeFileSync(fault, "refuse\n");
-    await say(app, next, "try the handoff while owner publication refuses");
+    try {
+        await say(app, next, "try the handoff while owner publication refuses");
+    } finally {
+        delete fixture.aroundAdoption;
+    }
+    assert.ok(fenced, "the lifecycle command was tried between snapshot and adoption");
     assert.ok(!existsSync(fault), "the fault occurred at runner owner publication");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
     if (grants) assert.equal(workerRecord(fmHome, task).main, from, "worker records do not change if the runner owner refuses publication");
