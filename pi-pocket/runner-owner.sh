@@ -6,7 +6,7 @@
 # Only pass a previous owner line for an observed archive or an explicit handoff.
 # rebind-check and rebind use the claim arguments and require the exact previous owner.
 # They keep the settled generation, startup receipt, supervisor state and worker leases.
-# rebind-check lists the live worker IDs and makes no changes; rebind updates the owner and workers.
+# rebind-check lists live worker IDs and addresses without changes; rebind updates the owner and workers.
 #
 # runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
 #     <home> <installation-uuid> <home-uuid> <conversation> <generation-uuid> [<operation args>...]
@@ -111,7 +111,7 @@ valid_mutex_path() {
   fi
 }
 safe_mutex() { valid_mutex_path "$mutex" && valid_mutex_path "$mutex.steal"; }
-stage_dir= owner_tmp=
+stage_dir="" owner_tmp=""
 cleanup() {
   if [ -n "$owner_tmp" ]; then rm -f -- "$owner_tmp"; fi
   if [ -n "$stage_dir" ]; then
@@ -166,7 +166,8 @@ if [ "$operation" = rebind ] || [ "$operation" = rebind-check ]; then
   node "$worker" worker-rebind "$old_id" "$conversation" || refuse workers-pending
   if [ "$owner" = "$previous" ]; then
     owner_tmp=$(mktemp "$lock/owner.pending.XXXXXX") || refuse unavailable
-    printf '%s\n' "$owner_line" > "$owner_tmp" && mv -f "$owner_tmp" "$lock/owner" || refuse unavailable
+    printf '%s\n' "$owner_line" > "$owner_tmp" || refuse unavailable
+    mv -f "$owner_tmp" "$lock/owner" || refuse unavailable
     owner_tmp=
   fi
   printf 'rebound\n'

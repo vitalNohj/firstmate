@@ -1082,14 +1082,13 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
             if (!Array.isArray(children) || !children.every(adoptable)) return refused(check.stdout.trim() || "runner lock or worker records did not verify.");
             if (!authorized()) return undefined;
+            let branchAddress: string | undefined;
             if (!undo) {
                 if (adopt === undefined) return undefined;
                 const branch = old.branch;
-                if (branch?.closed !== true && branch?.session !== undefined) {
-                    if (branch.address === undefined) return refused("the supervision session has no recorded link address.");
-                    children.push({ session: branch.session, address: branch.address });
-                }
-                await adopt(from, id, children, authorized);
+                if (branch?.closed !== true && branch?.session !== undefined) children.push({ session: branch.session, address: branch.address });
+                const addresses = await adopt(from, id, children, authorized);
+                if (branch?.session !== undefined) branchAddress = addresses.get(branch.session);
             }
             if (!authorized()) return undefined;
             const ran = await call("rebind");
@@ -1100,6 +1099,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const current = index.sessions[from];
                 if (current === undefined || runnerOwner(index.installation, String(from), current) !== previous) throw new Error("runner predecessor changed");
                 const { archived: _archive, retiring: _retiring, ...binding } = current;
+                if (binding.branch !== undefined && branchAddress !== undefined) binding.branch = { ...binding.branch, address: branchAddress };
                 index.sessions[id] = binding;
                 delete index.sessions[from];
                 await writeJson(path, index);
@@ -2780,10 +2780,12 @@ function createWorkers(host: Partial<Host>, web: PocketSurface | undefined, hand
         return records;
     }
 
-    async function moveLocal(records: WorkerRecord[], main: number): Promise<void> {
+    async function moveLocal(records: WorkerRecord[], main: number, addresses?: ReadonlyMap<number, string>): Promise<void> {
         for (const record of records) await lane(record.session, async () => {
             const current = await byTask(record.home, record.task);
-            if (current?.session === record.session && current.main === record.main) await save({ ...current, main });
+            if (current?.session === record.session && current.main === record.main) {
+                await save({ ...current, main, address: addresses?.get(record.session) ?? current.address });
+            }
         });
     }
 
@@ -3468,33 +3470,40 @@ async function branchOf(home: string | undefined, conversationId: ConversationId
     return branch ? (record.main as unknown as ConversationId) : undefined;
 }
 
-type Adoptable = { session: number; address: string };
+type Adoptable = { session: number; address?: string };
+type AdoptTarget = { from: ConversationId } & ({ address: string; session?: never } | { session: ConversationId; address?: never });
 
 function adoptable(value: unknown): value is Adoptable {
     if (value === null || typeof value !== "object") return false;
     const child = value as Partial<Adoptable>;
-    return typeof child.session === "number" && validPocketId(child.session) && typeof child.address === "string" && child.address.length > 0;
+    return typeof child.session === "number" && validPocketId(child.session) &&
+        (child.address === undefined || (typeof child.address === "string" && child.address.length > 0));
 }
 
 /** The core must move the linked family before Firstmate publishes a different lock holder. */
 function adoptArchived(host: Partial<Host>) {
     const linked = host.linkedSessions as (LinkedSessions & {
-        adopt?: (source: ConversationId, request: { from: ConversationId; address: string }, key: string) =>
-            Promise<{ session: ConversationId; address: string }>;
+        adopt?: (source: ConversationId, request: AdoptTarget, key: string) => Promise<{ session: ConversationId; address: string }>;
     }) | undefined;
     if (typeof linked?.adopt !== "function") return undefined;
     const destinations = new Map<number, number>();
     return async (from: number, to: number, children: Adoptable[], authorized: () => boolean) => {
         const destination = destinations.get(from);
         if (destination !== undefined && destination !== to) throw new Error(`continue the pending handoff in conversation ${destination}.`);
-        if (!children.every(adoptable)) throw new Error("an existing worker or supervision session has no verified link address.");
+        if (!children.every(adoptable)) throw new Error("a worker or supervision record has an invalid session or address.");
+        const addresses = new Map<number, string>();
         for (const { session, address } of children) {
             if (!authorized()) throw new Error("owner authority changed during handoff.");
-            const receipt = await linked.adopt!(pocketId(to), { from: pocketId(from), address }, `firstmate-adopt-${from}-${to}-${session}`);
+            // Older supervision records store only a session ID. Pocket verifies that it is a direct child.
+            const target = address === undefined ? { session: pocketId(session) } : { address };
+            const receipt = await linked.adopt!(pocketId(to), { from: pocketId(from), ...target }, `firstmate-adopt-${from}-${to}-${session}`);
             // A partial adoption must continue to the same new owner; stable keys replay the accepted moves.
             destinations.set(from, to);
-            if (Number(receipt.session) !== session || receipt.address !== address) throw new Error("Pocket's adoption receipt named a different session or address.");
+            if (Number(receipt.session) !== session || typeof receipt.address !== "string" || !receipt.address ||
+                (address !== undefined && receipt.address !== address)) throw new Error("Pocket's adoption receipt named a different session or address.");
+            addresses.set(session, receipt.address);
         }
+        return addresses;
     };
 }
 
@@ -3513,21 +3522,21 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
         const record = await branchRecord(home);
         if (record?.main === from && record.starting === true) return;
         const candidates = await workers.localRecords(home, from);
+        let addresses: ReadonlyMap<number, string> | undefined;
         if (undo === undefined) {
             if (adopt === undefined || input === undefined) return;
             const authorized = () => handoffs.archiveClaim(from, to, input.person);
-            const children = candidates.filter((worker) => worker.retired !== true && worker.archived !== true)
+            const children: Adoptable[] = candidates.filter((worker) => worker.retired !== true && worker.archived !== true)
                 .map(({ session, address }) => ({ session, address }));
-            if (record?.main === from && validPocketId(record.branch)) {
-                if (record.address === undefined) throw new Error("the supervision session has no recorded link address.");
-                children.push({ session: record.branch, address: record.address });
-            }
-            await adopt(from, to, children, authorized);
+            if (record?.main === from && validPocketId(record.branch)) children.push({ session: record.branch, address: record.address });
+            addresses = await adopt(from, to, children, authorized);
             if (!authorized()) return;
         } else if (handoffs.replacement(from, to) === undefined) return;
 
-        await workers.moveLocal(candidates, to);
-        if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to });
+        await workers.moveLocal(candidates, to, addresses);
+        if (record?.main === from) {
+            await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to, address: addresses?.get(record.branch) ?? record.address });
+        }
         const receipt = lockKey(home);
         await writeRecord(receipt, `${SERVER_PID}\t${from}\t${to}\n`);
         try {

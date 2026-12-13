@@ -231,7 +231,7 @@ function queueTaskWake(home: string, task: string): string {
     return `signal: ${task}.status`;
 }
 
-type BranchRecord = { main: number; branch: number; start: number; starting?: boolean };
+type BranchRecord = { main: number; branch: number; address?: string; start: number; starting?: boolean };
 
 function branchRecord(home: string): BranchRecord | undefined {
     const path = join(home, "state", ".pocket-branch");
@@ -435,7 +435,7 @@ const route = (request: unknown) => {
 type FixtureReplacement = { from: number; to: number; by: string };
 type HandoffFixture = {
     replace: Set<(event: FixtureReplacement) => unknown>;
-    adopt(from: number, to: number, address: string): Promise<{ session: number; address: string }>;
+    adopt(from: number, to: number, selector: number | string): Promise<{ session: number; address: string }>;
 };
 const fakeHandoffs = new Map<string, HandoffFixture>();
 (globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.tests.handoffs")] = fakeHandoffs;
@@ -459,7 +459,7 @@ export default function (host, web) {
             fixture.replace.add(listener);
             return () => fixture.replace.delete(listener);
         },
-        linkedSessions: { ...host.linkedSessions, adopt(to, { from, address }) { return fixture.adopt(Number(from), Number(to), address); } },
+        linkedSessions: { ...host.linkedSessions, adopt(to, { from, address, session }) { return fixture.adopt(Number(from), Number(to), address ?? Number(session)); } },
     }, web);
 }
 `);
@@ -2871,12 +2871,12 @@ async function handoffApp(enable: boolean) {
     const dataDir = mkdtempSync(join(root, "handoff-fixture-"));
     const replace = new Set<(event: FixtureReplacement) => unknown>();
     const { LinkedSessionPeersDoc } = await import(join(checkout, "src", "server", "docs.ts"));
-    const move = (from: number, to: number, selected: number[] | string) => app.commit(async (tx) => {
+    const move = (from: number, to: number, selected: number[] | number | string) => app.commit(async (tx) => {
         const { items } = await app.sessionsIn(tx);
         assert.equal(items[from].archived, true, "the core checks that the predecessor is archived");
         const prior = await tx.doc(LinkedSessionPeersDoc, from);
         const next = await tx.doc(LinkedSessionPeersDoc, to);
-        const children = typeof selected === "string" ? [prior.peers[selected]] : selected;
+        const children = Array.isArray(selected) ? selected : [typeof selected === "number" ? selected : prior.peers[selected]];
         for (const child of children) {
             const link = items[child]?.linkedFrom;
             assert.ok(link?.id === from || link?.id === to, "only a recorded child can move");
@@ -2885,9 +2885,10 @@ async function handoffApp(enable: boolean) {
                 if (peer === child) next.peers[address] = child;
             }
         }
-        return children[0];
+        const session = children[0];
+        return { session, address: typeof selected === "string" ? selected : Object.keys(prior.peers).findLast((key) => prior.peers[key] === session)! };
     }, context);
-    fakeHandoffs.set(dataDir, { replace, async adopt(from, to, address) { return { session: await move(from, to, address), address }; } });
+    fakeHandoffs.set(dataDir, { replace, adopt: move });
     const app = await open(dataDir, enable, true);
     const replaced = async (from: number, to: number, children: number[]) => {
         if (replace.size === 0) return;
@@ -2945,7 +2946,11 @@ test("Undo hands the lock, branch and live worker over to the proven replacement
 });
 
 test("plain archive admits only a new owner session and moves the recorded workers and branch", { timeout: 75_000 }, async () => {
-    const { app, fmHome, id, branch, replace } = await handoffMain();
+    const { app, fmHome, id, replace } = await handoffMain();
+    const branchPath = join(fmHome, "state", ".pocket-branch");
+    const { address, ...legacy } = readJsonFile(branchPath) as BranchRecord;
+    assert.ok(address, "a new branch records Pocket's link address");
+    writeFileSync(branchPath, JSON.stringify(legacy));
     const worker = await spawnWorker(fmHome, id, "archive-worker", worktree("handoff-archive-worker"));
     await idle(app, worker);
     const sibling = await newSession(app, fmHome);
@@ -2966,7 +2971,8 @@ test("plain archive admits only a new owner session and moves the recorded worke
     const successor = await newSession(app, fmHome);
     await say(app, successor, "claim archived firstmate");
     assert.equal(localPocketLock(fmHome), `pi-pocket:${successor}`);
-    assert.equal(readJsonFile(join(fmHome, "state", ".pocket-branch")).branch, branch);
+    assert.deepEqual(readJsonFile(branchPath), { ...legacy, main: successor, address }, "the existing supervision session moves by ID and saves its verified address");
+    assert.ok((await app.linkedSessions.list(successor)).some((row) => row.address === address));
     assert.equal(workerRecord(fmHome, "archive-worker").main, successor);
     await bridgeUp(fmHome, successor);
     const killed = await bridgeCall(fmHome, successor, ["kill", "--session", String(worker)]);
