@@ -84,6 +84,7 @@ It checks again after the runner reconnects, without a new message and without r
 After the server restarts or the extension reloads, the same conversation verifies its settled binding and resumes monitoring on its next turn, including a turn started by a worker report.
 A new claim or plain archive handoff still requires a direct owner message.
 On Pi Pocket versions that support Undo on a runner, send the replacement's draft or a new message in that conversation to finish the handoff and resume the monitor.
+If you archive the replacement while the runner handoff is still pending, unarchive it and send a message there to resume.
 A lost link, elapsed time, server restart, or removal of the opt-in does not clear the lock.
 The add-on never falls back to server files, even if two computers use the same path.
 

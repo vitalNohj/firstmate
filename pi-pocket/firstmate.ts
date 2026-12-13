@@ -382,7 +382,7 @@ type Replacement = { from: number; to: number; by: string };
 type OwnerInput = { person: string; text: string };
 type ArchiveAdoption = { key: string; children: Adoptable[] };
 type Handoff = { from: number; to: number; person: string; adoption?: ArchiveAdoption };
-type RunnerHandoff = Handoff & { preparing?: "archive" | "undo"; cancelling?: true };
+type RunnerHandoff = Handoff & { preparing?: "archive" | "undo"; cancelling?: true; destinationArchive?: { value: true; observer: string } };
 const pocketId = (id: number) => id as unknown as ConversationId;
 const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
@@ -602,9 +602,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
         return changeRecord(path, async () => {
             const index = await load();
             const binding = index.sessions[conversationId];
-            if (binding === undefined) return;
-            binding.archived = { value: archived, observer };
-            await writeJson(path, index);
+            if (binding !== undefined) binding.archived = { value: archived, observer };
+            // The destination of a pending Undo has no binding of its own yet.
+            const pending = Object.values(index.sessions).find((entry) => entry.handoff?.to === conversationId)?.handoff;
+            if (pending !== undefined) pending.destinationArchive = archived ? { value: true, observer } : undefined;
+            if (binding !== undefined || pending !== undefined) await writeJson(path, index);
         });
     }));
 
@@ -1126,12 +1128,15 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             });
             const finish = (addresses?: ReadonlyMap<number, string>) => update(async (index, current) => {
                 if (current.handoff === undefined) throw new Error("runner handoff disappeared");
+                const observed = archive.get(id);
+                const archived = observed === undefined ? current.handoff.destinationArchive : observed ? { value: true, observer } : undefined;
                 delete current.handoff;
                 if (addresses !== undefined) {
                     const { archived: _archive, retiring: _retiring, ...binding } = current;
+                    if (archived !== undefined && !archive.has(id)) archive.set(id, true);
                     const branchAddress = binding.branch?.session === undefined ? undefined : addresses.get(binding.branch.session);
                     if (binding.branch !== undefined && branchAddress !== undefined) binding.branch = { ...binding.branch, address: branchAddress };
-                    index.sessions[id] = binding;
+                    index.sessions[id] = { ...binding, archived };
                     delete index.sessions[from];
                 }
                 await writeJson(path, index);
@@ -1141,6 +1146,11 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     { BASH_ENV: "" }, context);
                 return result.code === 0 && result.stdout === "unprepared\n" && result.stderr === "";
             };
+            const releaseRunnerFence = async () => {
+                const result = await call("rebind-cancel");
+                return (result.code === 0 && result.stdout === "cancelled\n") ||
+                    (runnerOperationUnsupported(result) && await noRunnerFence());
+            };
             const cancel = async (reason: string) => {
                 // Never allow a retry to submit the old batch after the runner releases its fence.
                 await update(async (index, current) => {
@@ -1148,10 +1158,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     current.handoff = { ...scope, cancelling: true };
                     await writeJson(path, index);
                 });
-                const result = await call("rebind-cancel");
-                const cancelled = (result.code === 0 && result.stdout === "cancelled\n") ||
-                    (runnerOperationUnsupported(result) && await noRunnerFence());
-                if (!cancelled) return refused("the runner could not release the pending preparation.");
+                if (!(await releaseRunnerFence())) return refused("the runner could not release the pending preparation.");
                 await finish();
                 return refused(reason);
             };
@@ -1167,6 +1174,20 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             attended.delete(from);
             if (pending.cancelling === true) return cancel("the pending handoff was cancelled. Send a new owner message to try again.");
             if (pending.preparing === "archive" && !authorized()) return cancel("the archive no longer authorizes this handoff.");
+            const undo = pending.preparing !== "archive" && pending.adoption === undefined;
+            const deferUndo = async () => {
+                if (!undo) return undefined;
+                const archived = archive.get(id) ?? pending.destinationArchive?.value;
+                const requester = host.requesterOf?.(pocketId(id));
+                if (archived !== true && host.roleOf?.(person) === "owner" && (requester === undefined || requester === person)) return undefined;
+                // Undo already moved the Pocket links. Keep that proof, but release any uncommitted runner fence.
+                if (await releaseRunnerFence()) return refused(archived === true ? "Unarchive the Undo replacement to continue." : "The Undo replacement is not available to its owner.");
+                // The runner may have published its exact new owner before a lost reply. Only repair that committed move.
+                if ((await readOwner(ops, context)).body === `${runnerOwner(installation, String(id), old)}\n`) return undefined;
+                return refused("the runner could not release the pending Undo preparation.");
+            };
+            const deferred = await deferUndo();
+            if (deferred !== undefined) return deferred;
             // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
             const check = await call("rebind-prepare");
             if (runnerOperationUnsupported(check)) {
@@ -1177,7 +1198,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const snapshot: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
             if (!Array.isArray(snapshot) || !snapshot.every(adoptable)) {
                 const reason = check.stdout.trim() || "runner lock or worker records did not verify.";
-                return pending.preparing === undefined ? refused(reason) : cancel(reason);
+                return pending.preparing === "archive" ? cancel(reason) : refused(reason);
             }
             const ready = await update(async (index, current) => {
                 const archive = pending.preparing === "archive" || pending.adoption !== undefined;
@@ -1194,8 +1215,8 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     return observed.size === children.length && children.length === expected.length && expected.every(({ session, address }) =>
                         observed.has(session) && (address === undefined || observed.get(session) === address)) ? pending : undefined;
                 }
-                if (pending.preparing === undefined) return pending;
-                current.handoff = { ...scope, ...(archive ? { adoption: newAdoption(children) } : {}) };
+                if (pending.preparing !== "archive") return current.handoff;
+                current.handoff = { ...scope, adoption: newAdoption(children) };
                 await writeJson(path, index);
                 return current.handoff;
             });
@@ -1209,6 +1230,8 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const addresses = ready.adoption === undefined ? new Map<number, string>() : await adopt?.move(ready, authorized);
             if (addresses === undefined && adopt === undefined) return refused("Pi Pocket cannot verify the pending adoption.");
             if (addresses === undefined) return cancel("Pocket did not authorize the adoption.");
+            const deferredBeforePublish = await deferUndo();
+            if (deferredBeforePublish !== undefined) return deferredBeforePublish;
             const ran = await call("rebind");
             if (ran.code !== 0 || ran.stdout !== "rebound\n") return refused(ran.stdout.trim() || "runner lock did not verify.");
             await workers.moveRunnerProjection(from, id, home, old.generation);
@@ -3644,7 +3667,10 @@ function adoptArchived(host: Partial<Host>) {
             const receipt = await call(pocketId(to), { from: pocketId(from), replayOnly: true }, `firstmate-adopt-probe-${randomUUID()}`);
             if (receipt !== null) throw new Error("Pocket returned an unexpected receipt for a new adoption key.");
         } catch (error) {
-            if ((error as { status?: unknown } | null)?.status === 400) return false;
+            // Only the single-child API's missing-selector response identifies that old surface.
+            // Other 400s are validation failures and must not trigger runner retirement.
+            const refusal = error as { status?: unknown; message?: unknown } | null;
+            if (refusal?.status === 400 && refusal.message === "Name the archived lead and give exactly one worker address or session id.") return false;
             throw error;
         }
         batchVerified = true;
