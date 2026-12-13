@@ -1106,6 +1106,9 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 }
                 await writeJson(path, index);
             });
+            // A legacy helper cannot create a fence. Still check for one left by a newer helper before clearing the journal.
+            const noRunnerFence = async () => (await ops.info("state/.lock/runner-handoff",
+                withAbortSignal(AbortSignal.timeout(HOME_PROBE_MS), context), false)) === undefined;
             const cancel = async (reason: string) => {
                 // Never allow a retry to submit the old batch after the runner releases its fence.
                 await update(async (index, current) => {
@@ -1114,7 +1117,9 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     await writeJson(path, index);
                 });
                 const result = await call("rebind-cancel");
-                if (result.code !== 0 || result.stdout !== "cancelled\n") return refused("the runner could not release the pending preparation.");
+                const cancelled = (result.code === 0 && result.stdout === "cancelled\n") ||
+                    (runnerOperationUnsupported(result) && await noRunnerFence());
+                if (!cancelled) return refused("the runner could not release the pending preparation.");
                 await finish();
                 return refused(reason);
             };
@@ -1133,7 +1138,8 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
             const check = await call("rebind-prepare");
             if (runnerOperationUnsupported(check)) {
-                if (old.handoff === undefined) await finish();
+                // A prepared adoption may have a Pocket receipt even if there is no runner fence.
+                if (pending.preparing !== undefined && await noRunnerFence()) await finish();
                 return refused(RUNNER_UPDATE_REQUIRED.detail);
             }
             const snapshot: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");

@@ -3139,6 +3139,64 @@ read -r -t 25 unused || true`, "fixture-lock", fmHome], { stdio: ["pipe", "pipe"
     }
 });
 
+for (const unarchive of [false, true]) {
+    test(`a legacy runner clears an interrupted preparation ${unarchive ? "after unarchive" : "while archived"}`,
+        { skip: !runnerCapable, timeout: 75_000 }, async (t) => {
+            const fmHome = await home({ runner: true });
+            optIn(fmHome);
+            rmSync(join(fmHome, "state", ".wake-queue"));
+            const helper = join(fmHome, "pi-pocket", "runner-owner.sh");
+            const current = join(dirname(helper), "runner-owner-current.sh");
+            const trace = join(fmHome, "stub", "legacy-rebind");
+            copyFileSync(helper, current);
+            writeFileSync(helper, `#!/usr/bin/env bash
+case "$2" in
+  rebind|rebind-*) printf '%s\\n' "$2" >> ${JSON.stringify(trace)}; exit 2 ;;
+esac
+exec bash ${JSON.stringify(current)} "$@"
+`);
+            const { app, dataDir, fixture } = await handoffApp(true);
+            const remote = await runnerFixture(app, fmHome);
+            t.after(async () => { await remote.close(); await app.close(); });
+            await remote.connect();
+            const create = async () => {
+                const { id } = await app.commands.createSession(owner(app), { cwd: fmHome, runner: remote.link.id });
+                await app.commands.configure(id, owner(app), { model: { provider: "faux", modelId: "faux-1" }, thinkingLevel: "off" });
+                return id;
+            };
+            const from = await create();
+            assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/);
+            const original = fixtureOwner(fmHome);
+            await app.commands.updateSession(from, owner(app), { archived: true });
+            const to = await create();
+            const index = join(dataDir, "firstmate-runner-owners.json");
+            await until(() => readJsonFile(index)?.sessions[from]?.archived?.value === true, "the archive to be recorded");
+            // Simulate the server losing the call after it saved the preparation, before the old helper replied.
+            const saved = readJsonFile(index);
+            saved.sessions[from].handoff = { from, to, person: owner(app).id, preparing: "archive" };
+            writeFileSync(index, JSON.stringify(saved));
+            let adoptions = 0;
+            fixture.aroundAdoption = (call) => { adoptions += 1; return call(); };
+            if (unarchive) {
+                await app.commands.updateSession(from, owner(app), { archived: false });
+                assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/,
+                    "cancelling an unsupported preparation makes the old owner visible on the same turn");
+            } else {
+                const notices = runnerNotices(app, to, t);
+                await say(app, to, "resume the interrupted preparation");
+                assert.ok(notices().some((notice) => notice.includes("Firstmate on this computer is out of date")));
+                assert.equal(readJsonFile(index).sessions[from].handoff, undefined, "the unsupported prepare leaves no pending handoff");
+                await app.commands.updateSession(from, owner(app), { archived: false });
+                assert.match(await runnerToolCall(app, from, "status"), /^Runner monitoring:/,
+                    "the old owner still works after unarchive");
+            }
+            assert.deepEqual(lines(trace), [unarchive ? "rebind-cancel" : "rebind-prepare"]);
+            assert.equal(adoptions, 0, "the old helper did not prepare any adoption");
+            assert.equal(readJsonFile(index).sessions[from].handoff, undefined);
+            assert.equal(fixtureOwner(fmHome), original, "clearing the handoff preserves the settled runner owner");
+        });
+}
+
 test("a runner keeps its generation, worker and owner index across Undo and archive handoffs", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);
