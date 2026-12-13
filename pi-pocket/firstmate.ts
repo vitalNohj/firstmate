@@ -3976,17 +3976,22 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             if (pending.recordsReady || pending.adoption === undefined) return true;
             if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
             // Only Pocket's answer that the old main is still active waits for its archive. Another refusal can clear.
+            let refused = false;
             let active = false;
             const epoch = missedEpoch;
             addresses = await adopt.move(pending, () => input?.person === person && archiveAuthorized(), (error) => {
-                if (!savedClaim()) skip?.add(from);
+                refused = true;
                 active = (error as { status?: unknown; message?: unknown } | null)?.status === 409 &&
                     (error as { message?: unknown }).message === POCKET_NOT_ARCHIVED;
             });
             if (addresses !== undefined) return true;
-            if (active && !savedClaim() && epoch === missedEpoch) refusedMissed.add(`${String(from)}:${String(to)}`);
             await rm(journal);
             pending = undefined;
+            // A refusal counts only once its intent is gone. Until then the journal keeps this main for recovery.
+            if (refused && !savedClaim()) {
+                skip?.add(from);
+                if (active && epoch === missedEpoch) refusedMissed.add(`${String(from)}:${String(to)}`);
+            }
             return false;
         };
         const committed = prior.id === to && prior.pid === SERVER_PID ? await authorize() : await moveLocalLock(home, prior, to, authorize);
