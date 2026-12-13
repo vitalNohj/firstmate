@@ -3895,9 +3895,15 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
     // Lock holders with no other recorded main, so a busy lead does not read every worker record on each request.
     // Only a lock move records another main, and every move here follows an archive, an Undo, or a handoff commit.
     const settledMissed = new Set<string>();
+    // Each of those events can change an answer still in flight, which then must not be cached.
+    let missedEpoch = 0;
+    const invalidateMissed = () => {
+        missedEpoch += 1;
+        settledMissed.clear();
+    };
     const onMissedArchive = (id: number) => {
         for (const key of refusedMissed) if (key.startsWith(`${String(id)}:`)) refusedMissed.delete(key);
-        settledMissed.clear();
+        invalidateMissed();
     };
     handoffs.onArchive.add(onMissedArchive);
     web?.onDispose?.(() => { handoffs.onArchive.delete(onMissedArchive); });
@@ -3907,10 +3913,11 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
     const missedPredecessor = async (home: string, to: number) => {
         const settled = `${home}\0${String(to)}`;
         if (adopt === undefined || handoffs.archives.has(to) || settledMissed.has(settled)) return undefined;
+        const epoch = missedEpoch;
         // A main that Pocket refused waits for its next archive event. The newest saved archive goes first.
         const from = (await recordedMains(home, to)).filter((main) => missed(main, to) && !refusedMissed.has(`${String(main)}:${String(to)}`))
             .sort((a, b) => (handoffs.archives.get(b) ?? 0) - (handoffs.archives.get(a) ?? 0) || b - a)[0];
-        if (from === undefined && !await localHandoffPending(home)) settledMissed.add(settled);
+        if (from === undefined && !await localHandoffPending(home) && epoch === missedEpoch) settledMissed.add(settled);
         return from;
     };
     /** A top-level lead of its own: not a Firstmate worker or supervision session, and its history starts in it. */
@@ -3963,9 +3970,10 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             if (pending.recordsReady || pending.adoption === undefined) return true;
             if (adopt === undefined) throw new Error("Pi Pocket cannot verify the pending adoption");
             let asked = false;
+            const epoch = missedEpoch;
             addresses = await adopt.move(pending, () => (asked = input?.person === person && archiveAuthorized()));
             if (addresses !== undefined) return true;
-            if (asked && !savedClaim()) refusedMissed.add(`${String(from)}:${String(to)}`);
+            if (asked && !savedClaim() && epoch === missedEpoch) refusedMissed.add(`${String(from)}:${String(to)}`);
             await rm(journal);
             pending = undefined;
             return false;
@@ -3980,14 +3988,14 @@ function localHandoffs(host: Partial<Host>, handoffs: SessionHandoffs, workers: 
             if (record?.main === from) await writeJson(join(stateOf(home), BRANCH_RECORD), { ...record, main: to, address: addresses?.get(record.branch) ?? record.address });
             pending.recordsReady = true;
             await writeJson(journal, pending);
-            settledMissed.clear();
+            invalidateMissed();
         }
         return pending;
     });
 
     const report = (error: unknown, to: number) => host.notice?.("warning", `Firstmate handoff did not complete: ${(error as Error).message}`, pocketId(to));
     const replaced = async ({ from, to }: Replacement) => {
-        settledMissed.clear();
+        invalidateMissed();
         // Undo keeps the original placement. Do not infer a server home from a runner's cwd string.
         const home = homes.get(from);
         if (home !== undefined && host.cwdOf?.(pocketId(to)) === home) await transfer(home, to).catch((error) => report(error, to));
