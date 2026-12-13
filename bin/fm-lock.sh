@@ -44,10 +44,11 @@
 # owner, the same conversation re-acquires, and a restarted server's dead pid
 # is reclaimed like any stale owner.
 #
-# The drop-in alone publishes the short-lived .pocket-handoff receipt after
-# verifying a Pocket handoff. Its direct child invokes pocket-handoff <from>
-# with the destination's marker. This compares and moves only the sidecar,
-# under the usual claim mutex; it cannot acquire a free or different lock.
+# For pocket-handoff <from> <anchor>, the drop-in's direct child holds the claim
+# mutex and prints ready before Pocket can authorize the move. It publishes the
+# successor only on commit and a matching short-lived .pocket-handoff receipt.
+# The drop-in's .pocket-handoff.json intent fences ordinary claims until its
+# worker and supervision records agree with the lock, including on retry.
 #
 # A Pi Pocket runner owner occupies state/.lock as a directory, not a PID.
 # Only pi-pocket/runner-owner.sh can retire it; native acquisition refuses it.
@@ -275,21 +276,42 @@ refuse_live_owner() {  # <recorded-pid>
 if [ "${1:-}" = pocket-handoff ]; then
   receipt="$STATE/.pocket-handoff"
   from=${2:-}
+  anchor=${3:-}
   to=${FM_PI_POCKET_CONVERSATION:-}
-  [ "$#" -eq 2 ] && [ "$PI_POCKET" -eq 1 ] && [ "$PPID" = "$me" ] \
-    && [[ "$from" =~ ^[1-9][0-9]*$ && "$to" =~ ^[1-9][0-9]*$ && "$from" != "$to" ]] || exit 1
+  [ "$#" -eq 3 ] && [ "$PI_POCKET" -eq 1 ] && [ "$PPID" = "$me" ] \
+    && [[ "$from" =~ ^[1-9][0-9]*$ && "$to" =~ ^[1-9][0-9]*$ ]] \
+    && fm_session_pid_valid "$anchor" || exit 1
+  matches_pocket_lock() {
+    [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && [ "$(cat "$LOCK")" = "$anchor" ] \
+      && [ "$(fm_session_lock_recorded_session_id "$STATE")" = "$FM_PI_POCKET_SESSION_PREFIX$from" ] || return 1
+    [ "$anchor" != "$me" ] || return 0
+    fm_session_lock_pid_verdict "$anchor"
+    [ "$FM_SESSION_LOCK_PID_VERDICT" = dead ]
+  }
   fm_lock_acquire_wait_bounded "$CLAIM_LOCK" 2 || exit 1
   CLAIM_LOCK_HELD=1
+  matches_pocket_lock || exit 1
+  printf 'ready\n'
+  IFS= read -r -t 15 answer && [ "$answer" = commit ] || exit 1
   [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ -O "$receipt" ] \
-    && [ "$(cat "$receipt")" = "$me"$'\t'"$from"$'\t'"$to" ] \
-    && [ -f "$LOCK" ] && [ ! -L "$LOCK" ] && [ "$(cat "$LOCK")" = "$me" ] \
-    && [ "$(fm_session_lock_recorded_session_id "$STATE")" = "$FM_PI_POCKET_SESSION_PREFIX$from" ] || exit 1
+    && [ "$(cat "$receipt")" = "$me"$'\t'"$from"$'\t'"$to" ] && matches_pocket_lock || exit 1
   publish_lock_session_or_die
+  if [ "$anchor" != "$me" ]; then
+    LOCK_LINE_PRE=$(mktemp "$STATE/.lock.pre.XXXXXX") || exit 1
+    printf '%s\n' "$me" > "$LOCK_LINE_PRE" && mv -f "$LOCK_LINE_PRE" "$LOCK" || exit 1
+  fi
   commit_lock_session
   echo "lock acquired: harness pid $me"
   exit 0
 fi
 
+refuse_pending_handoff() {
+  if [ -e "$STATE/.pocket-handoff.json" ] || [ -L "$STATE/.pocket-handoff.json" ]; then
+    echo "error: a Pi Pocket lock handoff is pending; operate read-only until it completes" >&2
+    exit 1
+  fi
+}
+refuse_pending_handoff
 if [ -f "$LOCK" ] && [ ! -L "$LOCK" ]; then
   old=$(cat "$LOCK" 2>/dev/null || true)
   if recorded_is_me "$old" || fm_session_lock_owned_by_self "$STATE"; then
@@ -312,6 +334,7 @@ if [ "$CLAIM_LOCK_HELD" -ne 1 ]; then
   fi
   CLAIM_LOCK_HELD=1
 fi
+refuse_pending_handoff
 
 if [ -e "$LOCK" ] || [ -L "$LOCK" ]; then
   if [ ! -f "$LOCK" ] || [ -L "$LOCK" ]; then

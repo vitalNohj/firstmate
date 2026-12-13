@@ -163,13 +163,16 @@ if [ "$operation" = rebind ] || [ "$operation" = rebind-check ]; then
     node "$worker" worker-rebind-check "$old_id" "$conversation" || refuse workers-pending
     exit 0
   fi
-  node "$worker" worker-rebind "$old_id" "$conversation" || refuse workers-pending
+  # Validate before publishing; workers are never rewritten while the predecessor still owns the lock.
+  # The server keeps a pending handoff until this idempotent repair and its own index both finish.
+  node "$worker" worker-rebind-check "$old_id" "$conversation" >/dev/null || refuse workers-pending
   if [ "$owner" = "$previous" ]; then
     owner_tmp=$(mktemp "$lock/owner.pending.XXXXXX") || refuse unavailable
     printf '%s\n' "$owner_line" > "$owner_tmp" || refuse unavailable
     mv -f "$owner_tmp" "$lock/owner" || refuse unavailable
     owner_tmp=
   fi
+  node "$worker" worker-rebind "$old_id" "$conversation" || refuse workers-pending
   printf 'rebound\n'
   exit 0
 fi

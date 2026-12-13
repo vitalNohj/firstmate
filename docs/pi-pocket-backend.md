@@ -30,19 +30,21 @@ Secondmates are not supported: Pi Pocket can start top-level sessions, but First
 
 ## Changing the owning conversation
 
-With Pi Pocket support for Undo replacement and linked-session adoption, **Undo** in the owning conversation moves supervision to the replacement fork.
+With Pi Pocket support for Undo replacement and batch linked-session adoption, **Undo** in the owning conversation moves supervision to the replacement fork.
 Firstmate only accepts a replacement that Pi Pocket identifies as an Undo by the owner of the home.
 It keeps the supervision session, worker sessions, task records, and worktree leases.
 An ordinary fork never takes the lock.
 
 To hand off without Undo, archive the owning conversation, then open a new top-level session in the same Firstmate home and send a message as the owner.
 The archive makes the old lock eligible for handoff, but does not free it for another harness or remove any worker.
-The new session takes the lock and adopts the recorded workers and supervision session.
+The new session takes the lock and adopts the recorded workers and supervision session as one group.
 A session that existed before the archive, a linked child, and an automatic turn cannot use this handoff.
-If you unarchive the old owner before handoff, it keeps the lock.
+If you unarchive the old owner before Pi Pocket accepts the group, it keeps the lock and the linked sessions.
+After Pi Pocket accepts the group, an interrupted handoff can finish in the destination conversation without moving the links again.
+Send another owner message there if a notice says the handoff did not complete.
 Deleting a session does not authorize handoff.
 
-The drop-in must observe the Pi Pocket events that authorize the handoff.
+The drop-in must observe the Pi Pocket events that authorize a new handoff.
 It cannot infer a handoff from a title, copied history, or an archive that it missed while offline or reloading.
 Without the new Pi Pocket capabilities, a server-local conversation keeps the existing lock rules and a runner home uses its [legacy handoff](#runner-recovery-and-compatibility).
 A different live owner still makes a new conversation read-only.

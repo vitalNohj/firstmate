@@ -433,9 +433,12 @@ const route = (request: unknown) => {
 };
 
 type FixtureReplacement = { from: number; to: number; by: string };
+type FixtureAdoption = { from: number; sessions: number[]; replayOnly?: boolean };
+type FixtureReceipt = { session: number; address: string }[] | null;
 type HandoffFixture = {
     replace: Set<(event: FixtureReplacement) => unknown>;
-    adopt(from: number, to: number, selector: number | string): Promise<{ session: number; address: string }>;
+    adopt(to: number, request: FixtureAdoption, key: string): Promise<FixtureReceipt>;
+    aroundAdoption?: (next: () => Promise<FixtureReceipt>, to: number, request: FixtureAdoption) => Promise<FixtureReceipt>;
 };
 const fakeHandoffs = new Map<string, HandoffFixture>();
 (globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.tests.handoffs")] = fakeHandoffs;
@@ -445,21 +448,25 @@ async function open(dataDir: string, enable: boolean, fakeHandoff = false): Prom
     mkdirSync(extensions, { recursive: true });
     if (fakeHandoff) {
         // Supply the new host surface while still running real generation, tasks and bridge operations.
-        mkdirSync(join(extensions, "fixture"));
+        mkdirSync(join(extensions, "fixture"), { recursive: true });
         copyFileSync(dropIn, join(extensions, "fixture", "firstmate.ts"));
         writeFileSync(join(extensions, "firstmate.ts"), `/** @pocketExtraPaths */
 import create, { pocketApi, remoteSessions } from "./fixture/firstmate.ts";
 export { pocketApi, remoteSessions };
 export default function (host, web) {
-    if (typeof host.linkedSessions?.adopt === "function") return create(host, web);
     const fixture = globalThis[Symbol.for("firstmate.tests.handoffs")].get(host.dataDir);
+    const linked = host.linkedSessions;
+    const real = typeof linked?.adoptBatch === "function";
     return create({ ...host,
         on(name, listener) {
-            if (name !== "session.replaced") return host.on(name, listener);
+            if (real || name !== "session.replaced") return host.on(name, listener);
             fixture.replace.add(listener);
             return () => fixture.replace.delete(listener);
         },
-        linkedSessions: { ...host.linkedSessions, adopt(to, { from, address, session }) { return fixture.adopt(Number(from), Number(to), address ?? Number(session)); } },
+        linkedSessions: { ...linked, adoptBatch(to, request, key) {
+            const call = () => real ? linked.adoptBatch(to, request, key) : fixture.adopt(to, request, key);
+            return fixture.aroundAdoption === undefined ? call() : fixture.aroundAdoption(call, to, request);
+        } },
     }, web);
 }
 `);
@@ -2871,31 +2878,42 @@ async function handoffApp(enable: boolean) {
     const dataDir = mkdtempSync(join(root, "handoff-fixture-"));
     const replace = new Set<(event: FixtureReplacement) => unknown>();
     const { LinkedSessionPeersDoc } = await import(join(checkout, "src", "server", "docs.ts"));
-    const move = (from: number, to: number, selected: number[] | number | string) => app.commit(async (tx) => {
+    const move = (from: number, to: number, children: number[]) => app.commit(async (tx): Promise<FixtureReceipt> => {
         const { items } = await app.sessionsIn(tx);
-        assert.equal(items[from].archived, true, "the core checks that the predecessor is archived");
+        if (!items[from].archived || items[to].archived) return null;
         const prior = await tx.doc(LinkedSessionPeersDoc, from);
         const next = await tx.doc(LinkedSessionPeersDoc, to);
-        const children = Array.isArray(selected) ? selected : [typeof selected === "number" ? selected : prior.peers[selected]];
-        for (const child of children) {
-            const link = items[child]?.linkedFrom;
+        const moved: NonNullable<FixtureReceipt> = [];
+        for (const session of children) {
+            const link = items[session]?.linkedFrom;
             assert.ok(link?.id === from || link?.id === to, "only a recorded child can move");
-            items[child].linkedFrom = { ...link, id: to };
-            for (const [address, peer] of Object.entries(prior.peers)) {
-                if (peer === child) next.peers[address] = child;
-            }
+            items[session].linkedFrom = { ...link, id: to };
+            const address = Object.keys(prior.peers).findLast((key) => prior.peers[key] === session)!;
+            assert.ok(address);
+            next.peers[address] = session;
+            moved.push({ session, address });
         }
-        const session = children[0];
-        return { session, address: typeof selected === "string" ? selected : Object.keys(prior.peers).findLast((key) => prior.peers[key] === session)! };
+        return moved;
     }, context);
-    fakeHandoffs.set(dataDir, { replace, adopt: move });
+    const receipts = new Map<string, NonNullable<FixtureReceipt>>();
+    const fixture: HandoffFixture = {
+        replace,
+        async adopt(to, { from, sessions, replayOnly }, key) {
+            const previous = receipts.get(key);
+            if (previous !== undefined || replayOnly) return previous ?? null;
+            const receipt = await move(from, to, sessions);
+            if (receipt !== null) receipts.set(key, receipt);
+            return receipt;
+        },
+    };
+    fakeHandoffs.set(dataDir, fixture);
     const app = await open(dataDir, enable, true);
     const replaced = async (from: number, to: number, children: number[]) => {
         if (replace.size === 0) return;
         await move(from, to, children);
         for (const emit of replace) await emit({ from, to, by: owner(app).id });
     };
-    return { app, dataDir, replace, replaced };
+    return { app, dataDir, replace, replaced, fixture };
 }
 
 async function handoffMain() {
@@ -2929,7 +2947,8 @@ test("Undo hands the lock, branch and live worker over to the proven replacement
     const ordinaryFork = (await app.commands.fork(id, owner(app), {})).id;
     const successor = await undoLast(app, id);
     await replaced(id, successor, [branch, worker]);
-    await until(() => localPocketLock(fmHome) === `pi-pocket:${successor}`, "the lock to move without sending the draft", LONG);
+    await until(() => localPocketLock(fmHome) === `pi-pocket:${successor}` && !existsSync(join(fmHome, "state", ".pocket-handoff.json")),
+        "handoff to finish without sending the draft", LONG);
     assert.equal(workerRecord(fmHome, "undo-worker").main, successor);
     assert.equal(readJsonFile(join(fmHome, "state", ".pocket-branch")).main, successor);
     await bridgeUp(fmHome, successor);
@@ -2979,16 +2998,144 @@ test("plain archive admits only a new owner session and moves the recorded worke
     assert.equal(killed.code, 0, `${killed.out}${killed.err}`);
 });
 
+test("local handoff preserves the owner when the mutex refuses or unarchive wins", { timeout: 90_000 }, async () => {
+    const { app, fmHome, id, branch, fixture } = await handoffMain();
+    const state = join(fmHome, "state");
+    const worker = await spawnWorker(fmHome, id, "archive-race", worktree("archive-race"));
+    await idle(app, worker);
+    const lock = join(fmHome, "bin", "fm-lock.sh");
+    renameSync(lock, join(fmHome, "bin", "fixture-real-lock.sh"));
+    const entering = join(fmHome, "stub", "handoff-entered");
+    writeFileSync(lock, `#!/usr/bin/env bash
+if [ "\${1:-}" = pocket-handoff ]; then printf 'entered\\n' >> "$FM_HOME/stub/handoff-entered"; fi
+exec "$FM_HOME/bin/fixture-real-lock.sh" "$@"
+`, { mode: 0o755 });
+    const hold = spawn("bash", ["-c", `. "$1/bin/fm-wake-lib.sh"
+mutex="$1/state/.lock.acquire"
+fm_lock_try_acquire "$mutex" || exit 1
+trap 'fm_lock_release "$mutex"' EXIT
+printf 'held\\n'
+read -r -t 25 unused || true`, "fixture-lock", fmHome], { stdio: ["pipe", "pipe", "inherit"] });
+    hold.stdin.on("error", () => {});
+    const released = new Promise((resolve) => hold.once("close", resolve));
+    const unchanged = () => {
+        assert.equal(localPocketLock(fmHome), `pi-pocket:${id}`);
+        assert.equal(workerRecord(fmHome, "archive-race").main, id);
+        assert.equal(readJsonFile(join(state, ".pocket-branch")).main, id);
+        assert.equal(app.sessionMeta(worker)?.linkedFrom?.id, id);
+        assert.equal(app.sessionMeta(branch)?.linkedFrom?.id, id);
+        assert.ok(!existsSync(join(state, ".pocket-handoff.json")));
+    };
+    try {
+        assert.equal(await Promise.race([new Promise((resolve) => hold.stdout.once("data", (chunk) => resolve(String(chunk)))), released]), "held\n");
+        await app.commands.updateSession(id, owner(app), { archived: true });
+        const next = await newSession(app, fmHome);
+        await say(app, next, "claim while the mutex is held too long");
+        assert.equal(lines(entering).length, 1, "the handoff helper actually encountered the mutex");
+        unchanged();
+        const waiting = say(app, next, "claim again while waiting for the mutex");
+        try {
+            await until(() => lines(entering).length === 2, "the second handoff attempt to reach the held mutex", LONG);
+            await app.commands.updateSession(id, owner(app), { archived: false });
+        } finally {
+            hold.stdin.end();
+            await waiting;
+        }
+        unchanged();
+    } finally {
+        hold.stdin.end();
+        await released;
+    }
+
+    // Pause at the Pocket call itself: the direct human authority was checked in Firstmate,
+    // but Pocket must serialize archive revocation with the whole batch, not with each child.
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    const next = await newSession(app, fmHome);
+    let entered!: () => void;
+    let finish!: () => void;
+    const enteringBatch = new Promise<void>((resolve) => { entered = resolve; });
+    const finishBatch = new Promise<void>((resolve) => { finish = resolve; });
+    fixture.aroundAdoption = async (call, to, request) => {
+        assert.equal(to, next);
+        assert.deepEqual([...request.sessions].sort(), [branch, worker].sort());
+        entered();
+        await finishBatch;
+        return call();
+    };
+    const claiming = say(app, next, "claim before an unarchive at the batch boundary");
+    try {
+        assert.equal(await Promise.race([enteringBatch.then(() => "batch entered"), claiming.then(() => "turn ended")]), "batch entered");
+        await app.commands.updateSession(id, owner(app), { archived: false });
+    } finally {
+        finish();
+        await claiming;
+        delete fixture.aroundAdoption;
+    }
+    unchanged();
+    await bridgeUp(fmHome, id);
+
+    // Now let Pocket commit, then drop its reply. An unarchive after that commit
+    // does not revoke it. The predecessor's watcher can recover using the saved key.
+    await app.commands.updateSession(id, owner(app), { archived: true });
+    const destination = await newSession(app, fmHome);
+    let lostReply = false;
+    let replayed = false;
+    fixture.aroundAdoption = async (call, to, request) => {
+        assert.equal(to, destination);
+        const receipt = await call();
+        assert.equal(receipt?.length, 2);
+        if (!lostReply) {
+            lostReply = true;
+            await app.commands.updateSession(id, owner(app), { archived: false });
+            throw new Error("fixture lost the successful batch adoption reply");
+        }
+        assert.equal(request.replayOnly, true);
+        replayed = true;
+        return receipt;
+    };
+    try {
+        await say(app, destination, "claim before the batch reply is lost");
+        await bridgeUp(fmHome, destination);
+        assert.ok(lostReply && replayed, "the exact batch receipt was recovered after unarchive");
+        assert.equal(localPocketLock(fmHome), `pi-pocket:${destination}`);
+        assert.equal(workerRecord(fmHome, "archive-race").main, destination);
+        assert.equal(readJsonFile(join(state, ".pocket-branch")).main, destination);
+        assert.ok(!existsSync(join(state, ".pocket-handoff.json")));
+    } finally {
+        delete fixture.aroundAdoption;
+    }
+});
+
 test("a runner keeps its generation, worker and owner index across Undo and archive handoffs", { skip: !runnerCapable, timeout: 150_000 }, async (t) => {
     const fmHome = await home({ runner: true });
     optIn(fmHome);
     rmSync(join(fmHome, "state", ".wake-queue"));
     copyFileSync(join(bin, "..", "pi-pocket", "runner-worker.mjs"), join(fmHome, "pi-pocket", "runner-worker.mjs"));
     writeFileSync(join(fmHome, "config", "backend"), "pi-pocket\n");
-    const { app, dataDir, replace, replaced } = await handoffApp(false);
+    const { app: initial, dataDir, replace, replaced } = await handoffApp(false);
+    let app = initial;
     const grants = enableRunnerWorkerGrants(app);
     await app.setExtensionEnabled(owner(app), "firstmate.ts", true);
-    const remote = await runnerFixture(app, fmHome);
+    const commands = mkdtempSync(join(root, "runner-handoff-commands-"));
+    const index = join(dataDir, "firstmate-runner-owners.json");
+    const saved = `${index}.fixture-interrupted`;
+    const fault = join(fmHome, "stub", "runner-handoff-fault");
+    const mv = spawnSync("bash", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
+    assert.ok(mv);
+    writeFileSync(join(commands, "mv"), `#!/usr/bin/env bash
+set -eu
+if [[ \${2:-} = ${JSON.stringify(join(fmHome, "state", ".lock", "owner.pending."))}* ]] && [ -f ${JSON.stringify(fault)} ]; then
+    fault=$(cat ${JSON.stringify(fault)})
+    rm ${JSON.stringify(fault)}
+    [ "$fault" != refuse ] || exit 81
+    ${JSON.stringify(mv)} "$@"
+    ${JSON.stringify(mv)} ${JSON.stringify(index)} ${JSON.stringify(saved)}
+    mkdir ${JSON.stringify(index)}
+    exit 0
+fi
+exec ${JSON.stringify(mv)} "$@"
+`, { mode: 0o755 });
+    const remote = await runnerFixture(app, fmHome, commands);
     t.after(async () => { await remote.close(); await app.close(); });
     await remote.connect();
     const create = async () => {
@@ -3014,7 +3161,6 @@ test("a runner keeps its generation, worker and owner index across Undo and arch
         assert.ok(workerRecord(fmHome, task), result);
     } else t.diagnostic("This checkout lacks linked worker grants; tested the runner lock and owner index without a worker.");
     const children = grants ? [workerRecord(fmHome, task).session] : [];
-    const index = join(dataDir, "firstmate-runner-owners.json");
     const checkOwner = async (from: number, to: number) => {
         assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${to}\t`), "the exact runner generation stays settled");
         const { sessions } = readJsonFile(index);
@@ -3039,7 +3185,27 @@ test("a runner keeps its generation, worker and owner index across Undo and arch
     await say(app, formerSibling, "do not claim from a sibling");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
     const next = await create();
-    await say(app, next, "take over the archived runner home");
+    writeFileSync(fault, "refuse\n");
+    await say(app, next, "try the handoff while owner publication refuses");
+    assert.ok(!existsSync(fault), "the fault occurred at runner owner publication");
+    assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
+    if (grants) assert.equal(workerRecord(fmHome, task).main, from, "worker records do not change if the runner owner refuses publication");
+    assert.equal(readJsonFile(index).sessions[from].handoff.to, next);
+    // The first attempt already committed at Pocket's archive boundary. A later unarchive
+    // cannot revoke it, and an unavailable server index must not lose the receipt.
+    await app.commands.updateSession(from, owner(app), { archived: false });
+    writeFileSync(fault, "interrupt\n");
+    await say(app, next, "retry with runner publication but no writable server index");
+    assert.ok(existsSync(saved), "the exact predecessor index was saved immediately after rebind");
+    assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${next}\t`));
+    assert.equal(readJsonFile(saved).sessions[from].handoff.to, next);
+    rmdirSync(index);
+    renameSync(saved, index);
+    await remote.close();
+    await app.close();
+    app = await open(dataDir, true, true);
+    await remote.connect(app);
+    await say(app, next, "finish the exact runner handoff after restarting Pocket");
     await checkOwner(from, next);
     if (grants) {
         const sent = await runnerToolCall(app, next, "worker", { operation: "send", task, args: ["Verify runner handoff worked."] });
