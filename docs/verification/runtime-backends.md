@@ -2795,21 +2795,23 @@ The runner did not start a native watcher, supervision session, or worker bridge
 
 ### Supervision handoff on Undo or archive
 
-Verified on 2026-12-13 with Pi Pocket 0.33.0 (`74e576d5`), Node v24.21.0, and Linux 7.0.0-38-generic, using temporary app data, a separate runner process, and a scripted model.
+Verified on 2026-12-13 with Pi Pocket 0.33.0 (`b58e8f82`), Node v24.21.0, and Linux 7.0.0-38-generic, using temporary app data, a separate runner process, and a scripted model.
 
 ```sh
 FM_PI_POCKET_CHECKOUT="$POCKET_WITH_ADOPTION" \
-FM_PI_POCKET_DROPIN_FILTER='Undo hands|plain archive admits|keeps its generation|runner ownership survives|runner helper fences|a runner supervision branch handles' \
+FM_PI_POCKET_DROPIN_FILTER='a runner supervision branch handles|runner ownership survives|runner helper fences|Undo|plain archive admits|local handoff preserves|a runner keeps its generation' \
   systemd-run --user --scope -q --expand-environment=no -p CPUQuota=200% -- \
   bash bin/fm-test-run.sh --jobs 1 tests/fm-pi-pocket-dropin.test.sh
 ```
 
 ```text
 ✔ Undo hands the lock, branch and live worker over to the proven replacement
+✔ local Undo recovers its background tasks after the owner records move
 ✔ plain archive admits only a new owner session and moves the recorded workers and branch
+✔ local handoff preserves the owner when the mutex refuses or unarchive wins
 ✔ a runner keeps its generation, worker and owner index across Undo and archive handoffs
-ℹ tests 6
-ℹ pass 6
+ℹ tests 8
+ℹ pass 8
 ℹ fail 0
 ℹ skipped 0
 ```
@@ -2817,6 +2819,8 @@ FM_PI_POCKET_DROPIN_FILTER='Undo hands|plain archive admits|keeps its generation
 The Undo replacement on the server took the lock before its draft was sent and could message, interrupt, archive, and relaunch the worker.
 Plain archive moved a supervision session from a record with only its session ID and saved the address the host returned.
 The checks also confirmed that an ordinary fork or a pre-existing sibling could not claim the lock, and that unarchive kept the original owner.
+A scheduled runner turn read the missing receipt without starting adoption, and the next owner turn completed cancellation after the runner lost its reply.
+A saved runner batch with no prior fence was checked again without changing its receipt key.
 These checks used the real app API, not an installed service.
 
 ### Pi Durable 1.6 and 1.7 compatibility

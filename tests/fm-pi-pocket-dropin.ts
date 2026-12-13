@@ -438,7 +438,7 @@ type FixtureReceipt = { session: number; address: string }[] | null;
 type HandoffFixture = {
     replace: Set<(event: FixtureReplacement) => unknown>;
     adopt(to: number, request: FixtureAdoption, key: string): Promise<FixtureReceipt>;
-    aroundAdoption?: (next: () => Promise<FixtureReceipt>, to: number, request: FixtureAdoption) => Promise<FixtureReceipt>;
+    aroundAdoption?: (next: () => Promise<FixtureReceipt>, to: number, request: FixtureAdoption, key: string) => Promise<FixtureReceipt>;
 };
 const fakeHandoffs = new Map<string, HandoffFixture>();
 (globalThis as Record<symbol, unknown>)[Symbol.for("firstmate.tests.handoffs")] = fakeHandoffs;
@@ -465,7 +465,7 @@ export default function (host, web) {
         },
         linkedSessions: { ...linked, adopt(to, request, key) {
             const call = () => real ? linked.adopt(to, request, key) : fixture.adopt(to, request, key);
-            return fixture.aroundAdoption === undefined ? call() : fixture.aroundAdoption(call, to, request);
+            return fixture.aroundAdoption === undefined ? call() : fixture.aroundAdoption(call, to, request, key);
         } },
     }, web);
 }
@@ -3153,8 +3153,20 @@ test("a runner keeps its generation, worker and owner index across Undo and arch
     const index = join(dataDir, "firstmate-runner-owners.json");
     const saved = `${index}.fixture-interrupted`;
     const fault = join(fmHome, "stub", "runner-handoff-fault");
-    const mv = spawnSync("bash", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
-    assert.ok(mv);
+    const cancelFault = join(fmHome, "stub", "runner-handoff-cancel-fault");
+    const fence = join(fixtureLock(fmHome), "runner-handoff");
+    const commandPath = (name: string) => spawnSync("bash", ["-c", 'command -v "$1"', "fixture", name], { encoding: "utf8" }).stdout.trim();
+    const mv = commandPath("mv");
+    const rm = commandPath("rm");
+    assert.ok(mv && rm);
+    writeFileSync(join(commands, "rm"), `#!/usr/bin/env bash
+set -eu
+if [[ \${3:-} = ${JSON.stringify(fence)} ]] && [ -f ${JSON.stringify(cancelFault)} ]; then
+    ${JSON.stringify(rm)} "$@" ${JSON.stringify(cancelFault)}
+    exit 81
+fi
+exec ${JSON.stringify(rm)} "$@"
+`, { mode: 0o755 });
     writeFileSync(join(commands, "mv"), `#!/usr/bin/env bash
 set -eu
 if [[ \${2:-} = ${JSON.stringify(join(fmHome, "state", ".lock", "owner.pending."))}* ]] && [ -f ${JSON.stringify(fault)} ]; then
@@ -3225,8 +3237,43 @@ exec ${JSON.stringify(mv)} "$@"
     assert.equal(readJsonFile(index).sessions[from].handoff, undefined, "a busy runner leaves no pending adoption");
     if (grants) assert.equal(app.sessionMeta(children[0])?.linkedFrom?.id, from);
 
+    // Prepare a batch that Pocket never accepted. An automatic turn can check for a receipt, but cannot start adoption.
+    const adoptionCalls: { key: string; replayOnly: boolean }[] = [];
+    let receipt: FixtureReceipt | undefined;
+    fixture.aroundAdoption = async (call, _to, request, key) => {
+        adoptionCalls.push({ key, replayOnly: request.replayOnly === true });
+        if (!request.replayOnly) throw new Error("fixture: Pocket did not receive the adoption request");
+        receipt = await call();
+        return receipt;
+    };
+    let cancelledKey: string;
+    try {
+        await say(app, next, "prepare a handoff that Pocket does not receive");
+        cancelledKey = readJsonFile(index).sessions[from].handoff.adoption.key;
+        assert.ok(existsSync(fence), "the original batch has a runner fence");
+        writeFileSync(cancelFault, "");
+        // A Pocket schedule carries the owner's authority for a receipt read, but no direct owner message event.
+        const scheduled = "check pending cancellation";
+        await app.commands.schedule(next, owner(app), { text: scheduled, next: app.now() + 1000 });
+        await until(async () => (await userTexts(app, next)).some((text) => text.includes(`[scheduled] ${scheduled}`)), "the scheduled cancellation check");
+        await idle(app, next);
+        const receiptCheck = [{ key: cancelledKey, replayOnly: false }, { key: cancelledKey, replayOnly: true }];
+        assert.deepEqual(adoptionCalls, receiptCheck, "the automatic turn can read a receipt, not start adoption");
+        assert.equal(receipt, null, "Pocket has no receipt for the interrupted request");
+        assert.ok(!existsSync(cancelFault) && !existsSync(fence), "the runner released the fence but did not acknowledge cancellation");
+        assert.equal(readJsonFile(index).sessions[from].handoff.cancelling, true, "cancellation was stored before releasing the fence");
+        await say(app, next, "finish the interrupted cancellation");
+        assert.deepEqual(adoptionCalls, receiptCheck, "an owner turn must not submit the old batch after cancellation starts");
+        assert.equal(readJsonFile(index).sessions[from].handoff, undefined);
+        assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
+        if (grants) assert.equal(app.sessionMeta(children[0])?.linkedFrom?.id, from);
+    } finally {
+        delete fixture.aroundAdoption;
+    }
+
     let fenced = false;
-    fixture.aroundAdoption = async (call, to, request) => {
+    fixture.aroundAdoption = async (call, to, request, key) => {
+        assert.notEqual(key, cancelledKey, "only a new owner turn can prepare a new batch");
         assert.equal(to, next);
         assert.deepEqual(request.workers.map(({ session }) => session).sort(), [...children].sort());
         const old = fixtureOwner(fmHome).trimEnd().split("\t").slice(1);
@@ -3246,12 +3293,29 @@ exec ${JSON.stringify(mv)} "$@"
     assert.ok(!existsSync(fault), "the fault occurred at runner owner publication");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${from}\t`));
     if (grants) assert.equal(workerRecord(fmHome, task).main, from, "worker records do not change if the runner owner refuses publication");
-    assert.equal(readJsonFile(index).sessions[from].handoff.to, next);
-    // The first attempt already committed at Pocket's archive boundary. A later unarchive
-    // cannot revoke it, and an unavailable server index must not lose the receipt.
+    const pending = readJsonFile(index).sessions[from].handoff;
+    assert.equal(pending.to, next);
+    // Before the fence was introduced, a runner could have this saved batch and a committed receipt but no fence.
+    rmSync(fence);
+    // A later unarchive cannot revoke the committed receipt, and an unavailable server index must not lose it.
     await app.commands.updateSession(from, owner(app), { archived: false });
+    let replayed = false;
+    fixture.aroundAdoption = async (call, to, request, key) => {
+        assert.ok(existsSync(fence), "a saved pre-fence handoff checks and freezes the runner before Pocket recovery");
+        assert.equal(to, next);
+        assert.equal(request.replayOnly, true);
+        assert.equal(key, pending.adoption.key, "recovery must keep the original adoption key");
+        assert.deepEqual(request.workers.map(({ session }) => session), pending.adoption.children.map(({ session }: { session: number }) => session));
+        replayed = true;
+        return call();
+    };
     writeFileSync(fault, "interrupt\n");
-    await say(app, next, "retry with runner publication but no writable server index");
+    try {
+        await say(app, next, "retry with runner publication but no writable server index");
+    } finally {
+        delete fixture.aroundAdoption;
+    }
+    assert.ok(replayed, "the saved adoption receipt was checked again");
     assert.ok(existsSync(saved), "the exact predecessor index was saved immediately after rebind");
     assert.equal(fixtureOwner(fmHome), original.replace(`\t${id}\t`, `\t${next}\t`));
     assert.equal(readJsonFile(saved).sessions[from].handoff.to, next);

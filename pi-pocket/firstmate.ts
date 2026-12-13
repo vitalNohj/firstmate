@@ -382,7 +382,7 @@ type Replacement = { from: number; to: number; by: string };
 type OwnerInput = { person: string; text: string };
 type ArchiveAdoption = { key: string; children: Adoptable[] };
 type Handoff = { from: number; to: number; person: string; adoption?: ArchiveAdoption };
-type RunnerHandoff = Handoff & { preparing?: "archive" | "undo" };
+type RunnerHandoff = Handoff & { preparing?: "archive" | "undo"; cancelling?: true };
 const pocketId = (id: number) => id as unknown as ConversationId;
 const validPocketId = (id: number) => Number.isSafeInteger(id) && id > 0;
 
@@ -1072,7 +1072,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
     };
 
     const rebind = async (from: number, id: number, checked: Extract<HomeCheck, { kind: "preview" }>, helper: string,
-        person: string, authorized: () => boolean, undo: boolean, context: Context): Promise<RunnerPreview | undefined> => {
+        person: string, authorized: () => boolean, mode: "undo" | "archive" | "resume", context: Context): Promise<RunnerPreview | undefined> => {
         const { home, homeId, ops } = checked;
         return changeRecord(`${path}:handoff:${from}`, async () => {
             const { installation, sessions } = await load();
@@ -1085,12 +1085,17 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
             const call = (op: string) => ops.exec(["bash", helper, RUNNER_OWNER_VERSION, op, home, installation, homeId,
                 String(id), old.generation, previous], {}, context);
             const refused = (why: string): RunnerPreview => ({ notice: `Firstmate runner handoff did not complete: ${why}` });
-            const finish = (addresses?: ReadonlyMap<number, string>) => changeRecord(path, async () => {
+            const scope = { from, to: id, person };
+            const matches = (pending: RunnerHandoff) => pending.from === from && pending.to === id && pending.person === person;
+            const update = <T>(change: (index: RunnerIndex, current: RunnerBinding) => Promise<T>) => changeRecord(path, async () => {
                 const index = await load();
                 const current = index.sessions[from];
-                if (current === undefined || current.handoff?.to !== id || runnerOwner(index.installation, String(from), current) !== previous) {
-                    throw new Error("runner predecessor changed");
-                }
+                if (current === undefined || runnerOwner(index.installation, String(from), current) !== previous ||
+                    (current.handoff !== undefined && !matches(current.handoff))) throw new Error("runner predecessor changed");
+                return change(index, current);
+            });
+            const finish = (addresses?: ReadonlyMap<number, string>) => update(async (index, current) => {
+                if (current.handoff === undefined) throw new Error("runner handoff disappeared");
                 delete current.handoff;
                 if (addresses !== undefined) {
                     const { archived: _archive, retiring: _retiring, ...binding } = current;
@@ -1102,62 +1107,68 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 await writeJson(path, index);
             });
             const cancel = async (reason: string) => {
+                // Never allow a retry to submit the old batch after the runner releases its fence.
+                await update(async (index, current) => {
+                    if (current.handoff?.cancelling === true) return;
+                    current.handoff = { ...scope, cancelling: true };
+                    await writeJson(path, index);
+                });
                 const result = await call("rebind-cancel");
                 if (result.code !== 0 || result.stdout !== "cancelled\n") return refused("the runner could not release the pending preparation.");
                 await finish();
                 return refused(reason);
             };
-            let pending = old.handoff;
-            if (pending === undefined) {
-                if (!authorized() || (!undo && adopt === undefined)) return undefined;
-                pending = await changeRecord(path, async () => {
-                    const index = await load();
-                    const current = index.sessions[from];
-                    if (current === undefined || current.handoff !== undefined || runnerOwner(index.installation, String(from), current) !== previous) {
-                        throw new Error("runner predecessor changed");
-                    }
-                    if (!authorized()) return undefined;
-                    current.handoff = { from, to: id, person, preparing: undo ? "undo" : "archive" };
-                    await writeJson(path, index);
-                    return current.handoff;
-                });
-                if (pending === undefined) return undefined;
-            }
-            if (pending.from !== from || pending.to !== id || pending.person !== person) return refused("a different handoff is pending.");
+            const pending = old.handoff ?? await update(async (index, current) => {
+                if (mode === "resume" || !authorized() || (mode === "archive" && adopt === undefined)) return undefined;
+                if (current.handoff !== undefined) throw new Error("runner handoff changed");
+                current.handoff = { ...scope, preparing: mode };
+                await writeJson(path, index);
+                return current.handoff;
+            });
+            if (pending === undefined) return undefined;
+            if (!matches(pending)) return refused("a different handoff is pending.");
             attended.delete(from);
-            if (pending.preparing !== undefined) {
-                const archive = pending.preparing === "archive";
-                if (archive && !authorized()) return cancel("the archive no longer authorizes this handoff.");
-                // Persist the server fence first. The runner then checks its command slot and freezes all late commands
-                // under the claim mutex before it returns the exact worker set.
-                const check = await call("rebind-prepare");
-                if (runnerOperationUnsupported(check)) {
-                    await finish();
-                    return refused(RUNNER_UPDATE_REQUIRED.detail);
+            if (pending.cancelling === true) return cancel("the pending handoff was cancelled. Send a new owner message to try again.");
+            if (pending.preparing === "archive" && !authorized()) return cancel("the archive no longer authorizes this handoff.");
+            // Freeze the runner before reading its worker set, even on replay: older journals may predate the fence.
+            const check = await call("rebind-prepare");
+            if (runnerOperationUnsupported(check)) {
+                if (old.handoff === undefined) await finish();
+                return refused(RUNNER_UPDATE_REQUIRED.detail);
+            }
+            const snapshot: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
+            if (!Array.isArray(snapshot) || !snapshot.every(adoptable)) {
+                const reason = check.stdout.trim() || "runner lock or worker records did not verify.";
+                return pending.preparing === undefined ? refused(reason) : cancel(reason);
+            }
+            const ready = await update(async (index, current) => {
+                const archive = pending.preparing === "archive" || pending.adoption !== undefined;
+                if (pending.preparing === "archive" && !authorized()) return undefined;
+                const children: Adoptable[] = snapshot;
+                const branch = current.branch;
+                if (archive && branch !== undefined && !branch.closed) {
+                    if (branch.session === undefined) return undefined;
+                    children.push({ session: branch.session, address: branch.address });
                 }
-                const children: unknown = JSON.parse(check.code === 0 && check.stdout.startsWith("[") ? check.stdout : "null");
-                if (!Array.isArray(children) || !children.every(adoptable)) return cancel(check.stdout.trim() || "runner lock or worker records did not verify.");
-                const ready = await changeRecord(path, async () => {
-                    const index = await load();
-                    const current = index.sessions[from];
-                    if (current === undefined || current.handoff?.to !== id || runnerOwner(index.installation, String(from), current) !== previous) {
-                        throw new Error("runner predecessor changed");
-                    }
-                    if (archive && !authorized()) return undefined;
-                    const branch = current.branch;
-                    if (archive && branch !== undefined && !branch.closed) {
-                        if (branch.session === undefined) return undefined;
-                        children.push({ session: branch.session, address: branch.address });
-                    }
-                    current.handoff = { from, to: id, person, ...(archive ? { adoption: newAdoption(children) } : {}) };
-                    await writeJson(path, index);
-                    return current.handoff;
-                });
-                if (ready === undefined) return cancel("the archive or the supervision session did not verify.");
-                pending = ready;
+                if (pending.adoption !== undefined) {
+                    const expected = pending.adoption.children;
+                    const observed = new Map(children.map(({ session, address }) => [session, address]));
+                    return observed.size === children.length && children.length === expected.length && expected.every(({ session, address }) =>
+                        observed.has(session) && (address === undefined || observed.get(session) === address)) ? pending : undefined;
+                }
+                if (pending.preparing === undefined) return pending;
+                current.handoff = { ...scope, ...(archive ? { adoption: newAdoption(children) } : {}) };
+                await writeJson(path, index);
+                return current.handoff;
+            });
+            if (ready === undefined) {
+                if (pending.adoption !== undefined && (adopt === undefined || await adopt(pending, false) !== undefined)) {
+                    return refused("the runner worker set does not match the saved adoption. Keep the handoff pending.");
+                }
+                return cancel("the archive or the saved worker set did not verify.");
             }
             // A committed Pocket adoption is the authority even if the reply, archive event, or server process is lost.
-            const addresses = pending.adoption === undefined ? new Map<number, string>() : await adopt?.(pending, authorized());
+            const addresses = ready.adoption === undefined ? new Map<number, string>() : await adopt?.(ready, authorized());
             if (addresses === undefined && adopt === undefined) return refused("Pi Pocket cannot verify the pending adoption.");
             if (addresses === undefined) return cancel("Pocket did not authorize the adoption.");
             const ran = await call("rebind");
@@ -1184,8 +1195,12 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 if (requester !== undefined && requester !== pending.person) return undefined;
                 const helper = await runnerHelper(checked, context);
                 if (helper === undefined) return undefined;
+                // Pocket's requester persists across automatic turns. Only a direct owner input can start adoption.
+                const canClaim = () => id === pending.to && handoffs.archiveClaim(pending.from, pending.to, pending.person);
+                const input = (pending.adoption !== undefined || pending.preparing === "archive") && canClaim() ?
+                    await handoffs.ownerInput(api, context) : undefined;
                 const moved = await rebind(pending.from, pending.to, checked, helper, pending.person,
-                    () => id === pending.to && handoffs.archiveClaim(pending.from, pending.to, pending.person), pending.adoption === undefined, context);
+                    () => input?.person === pending.person && canClaim(), "resume", context);
                 return id === pending.to ? moved : undefined;
             }
             if (archive.get(id) === true) return undefined;
@@ -1194,7 +1209,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                 const helper = await runnerHelper(checked, context);
                 if (helper === undefined) return undefined;
                 const moved = await rebind(event.from, id, checked, helper, event.by,
-                    () => handoffs.replacement(event.from, id) !== undefined, true, context);
+                    () => handoffs.replacement(event.from, id) !== undefined, "undo", context);
                 if (moved !== undefined) return moved;
             }
             const input = await handoffs.ownerInput(api, context);
@@ -1254,7 +1269,7 @@ function registerRunnerPreview(host: Partial<Host>, presented: boolean, supervis
                     if (!authorized()) return reply(`This runner home belongs to conversation ${ownerId}. Archive it or send exactly: take over ${generation}`);
                     if (takeover === undefined && adopt !== undefined) {
                         const canMove = () => authorized() && handoffs.archiveClaim(Number(ownerId), id, input.person);
-                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, false, context) ??
+                        return await rebind(Number(ownerId), id, checked, helperPath, input.person, canMove, "archive", context) ??
                             reply("Open a new top-level conversation and send a message there to claim the archived lock.");
                     }
                     const switched = await changeRecord(`${path}:handoff:${ownerId}`, async () => {

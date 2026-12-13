@@ -6,7 +6,8 @@
 # Only pass a previous owner line for an observed archive or an explicit handoff.
 # rebind-prepare, rebind-cancel and rebind use the claim arguments and require the exact previous owner.
 # They keep the settled generation, startup receipt, supervisor state and worker leases.
-# Prepare freezes lifecycle commands with the usual mutex before listing workers.
+# Prepare freezes the previous owner's lifecycle commands before listing workers under the claim mutex.
+# If the successor already owns the lock, it only lists workers for receipt recovery.
 # Cancel releases that exact preparation; rebind publishes the owner and updates the workers.
 #
 # runner-owner.sh pi-pocket-runner-v1 <verify-owner|poll|verify|drain|ack|inbox-read|inbox-reply|inbox-ack|read>
@@ -175,9 +176,8 @@ if [[ "$operation" = rebind || "$operation" = rebind-* ]]; then
   [ -f "$worker" ] && [ ! -L "$worker" ] || refuse unavailable
   export FM_POCKET_RUNNER_COMMAND="$generation"
   if [ "$operation" = rebind-prepare ]; then
-    [ "$owner" = "$previous" ] || refuse changed
     children=$(node "$worker" worker-rebind-check "$old_id" "$conversation") || refuse workers-pending
-    if [ ! -f "$handoff" ]; then
+    if [ "$owner" = "$previous" ] && [ ! -f "$handoff" ]; then
       owner_tmp=$(mktemp "$lock/handoff.pending.XXXXXX") || refuse unavailable
       printf '%s\n' "$fence" > "$owner_tmp" && mv -f "$owner_tmp" "$handoff" || refuse unavailable
       owner_tmp=
